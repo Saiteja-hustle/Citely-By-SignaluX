@@ -41,6 +41,18 @@ API_URL = "https://api.dataforseo.com/v3/serp/google/organic/live/advanced"
 # The brand we're checking for. Change this in one place if it ever changes.
 BRAND_NAME = "CursorClip"
 
+# Known competitors to watch for by name — a reliable, exact-match signal
+# (same technique as the CursorClip named=Yes/No check, just for a list).
+# This is the trustworthy number; the bold-bullet extraction below is for
+# *discovering* names not yet on this list, not for the official count.
+# Seeded from what's shown up in testing so far — update this as the real
+# competitor set for CursorClip gets defined.
+KNOWN_COMPETITORS = [
+    "Loom", "Tella", "Screen Studio", "OBS Studio", "Cap", "Camtasia",
+    "Descript", "ScreenPal", "MotionShine", "Borumi", "FocuSee",
+    "Cursorful", "OpenScreen", "Screenhance Studio",
+]
+
 # Locked settings, matching what was hand-verified in the Playground.
 LOCATION_NAME = "United States"
 LANGUAGE_CODE = "en"
@@ -174,33 +186,67 @@ def extract_ai_overview_item(api_response: dict) -> dict | None:
     return None
 
 
-def brand_is_named(ai_overview_item: dict, brand_name: str) -> bool:
-    """
-    Search every text-bearing field of the ai_overview item (and its nested
-    elements/references) for the brand name, case-insensitive.
-    """
-    needle = brand_name.lower()
-    haystacks: list[str] = []
+def _collect_haystacks(ai_overview_item: dict, include_references: bool = True) -> list[str]:
+    """Every text-bearing field of the ai_overview item, and its nested
+    elements/references — shared by brand_is_named() and
+    find_known_competitors(), both of which are just "is this exact
+    string anywhere in here" checks.
 
-    haystacks.append(ai_overview_item.get("markdown") or "")
+    include_references=False restricts this to the VISIBLE answer text
+    only (markdown/title/text of the overview and its bullets) — skips
+    references[].source/title/text, which name the SITE CITING something,
+    not necessarily a recommended tool. (Caught a real false positive:
+    "Borumi" matched only because Borumi's site wrote a "Tella vs Loom"
+    comparison that got cited — Borumi wasn't actually named as an
+    alternative in the answer itself.) brand_is_named() still wants the
+    full set — our own brand getting cited as a source is still a
+    meaningful win — so this only narrows find_known_competitors().
+    """
+    haystacks: list[str] = [ai_overview_item.get("markdown") or ""]
 
     for element in ai_overview_item.get("items") or []:
         haystacks.append(element.get("title") or "")
         haystacks.append(element.get("text") or "")
         haystacks.append(element.get("markdown") or "")
-        for ref in element.get("references") or []:
+        if include_references:
+            for ref in element.get("references") or []:
+                haystacks.append(ref.get("source") or "")
+                haystacks.append(ref.get("title") or "")
+                haystacks.append(ref.get("text") or "")
+            for link in element.get("links") or []:
+                haystacks.append(link.get("title") or "")
+
+    if include_references:
+        for ref in ai_overview_item.get("references") or []:
             haystacks.append(ref.get("source") or "")
             haystacks.append(ref.get("title") or "")
             haystacks.append(ref.get("text") or "")
-        for link in element.get("links") or []:
-            haystacks.append(link.get("title") or "")
 
-    for ref in ai_overview_item.get("references") or []:
-        haystacks.append(ref.get("source") or "")
-        haystacks.append(ref.get("title") or "")
-        haystacks.append(ref.get("text") or "")
+    return haystacks
 
-    return any(needle in h.lower() for h in haystacks)
+
+def brand_is_named(ai_overview_item: dict, brand_name: str) -> bool:
+    """Is our own brand mentioned anywhere in this AI Overview?"""
+    needle = brand_name.lower()
+    return any(needle in h.lower() for h in _collect_haystacks(ai_overview_item))
+
+
+def find_known_competitors(ai_overview_item: dict, competitor_names: list[str]) -> list[str]:
+    """
+    Which names from KNOWN_COMPETITORS show up in the VISIBLE answer text
+    of this AI Overview? This is the reliable count — exact match against
+    a list you control, not a guess at what counts as "a real product"
+    (that's what the bold-bullet extraction is for: finding names not on
+    this list yet). Deliberately excludes citing-source names (a known
+    competitor whose site merely wrote a comparison article elsewhere
+    isn't "named as an alternative" here) — see _collect_haystacks().
+
+    Note: your own search keyword will often match too (e.g. searching
+    "tella alternative" surfaces "Tella" in the answer's own framing
+    text) — that's expected, not a bug; it's not a competitor citation.
+    """
+    haystacks_lower = [h.lower() for h in _collect_haystacks(ai_overview_item, include_references=False)]
+    return [name for name in competitor_names if any(name.lower() in h for h in haystacks_lower)]
 
 
 # --- stage 2.10: extract competitor + source ----------------------------
@@ -382,6 +428,9 @@ def check_keyword(prompt: dict) -> dict:
         ai_overview_item.get("asynchronous_ai_overview") if ai_overview_item else None
     )
     competitors = extract_competitors(ai_overview_item, BRAND_NAME) if ai_overview_item else []
+    known_competitors_named = (
+        find_known_competitors(ai_overview_item, KNOWN_COMPETITORS) if ai_overview_item else []
+    )
 
     return {
         "prompt_id": prompt["prompt_id"],
@@ -393,7 +442,8 @@ def check_keyword(prompt: dict) -> dict:
         "overview_present": overview_present,
         "named": named,
         "asynchronous_ai_overview": asynchronous,
-        "competitors": competitors,
+        "known_competitors_named": known_competitors_named,  # reliable count — from KNOWN_COMPETITORS
+        "competitors": competitors,  # discovery extraction — may include names not on the known list yet
         "raw_response": api_response,
     }
 
@@ -439,9 +489,12 @@ def main() -> None:
         print(
             f"  [{keyword}] overview={overview_flag}  "
             f"{BRAND_NAME} named={named_flag}  "
-            f"competitors={len(result['competitors'])}  "
+            f"known_competitors={len(result['known_competitors_named'])}  "
+            f"discovered={len(result['competitors'])}  "
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
+        if result["known_competitors_named"]:
+            print(f"      known: {', '.join(result['known_competitors_named'])}")
         for c in result["competitors"]:
             # the three non-negotiable fields for 2.10/2.11: name, source
             # type, source url — always printed, even when a field is missing
@@ -455,7 +508,7 @@ def main() -> None:
         flag = "⚠️  NAMED" if r["named"] else "ok"
         print(
             f"  {r['keyword']:<35} overview={r['overview_present']!s:<6} "
-            f"competitors={len(r['competitors']):<3} {flag}"
+            f"known_competitors={len(r['known_competitors_named']):<3} {flag}"
         )
 
 
