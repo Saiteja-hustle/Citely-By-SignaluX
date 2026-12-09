@@ -22,6 +22,7 @@ Usage:
 import base64
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,19 @@ LANGUAGE_CODE = "en"
 DEVICE = "desktop"
 OS = "macos"
 DEPTH = 10
+
+# --- stage 2.10/2.11 classification rules -------------------------------
+# Competitor = a tool/domain *named inside the AI Overview answer itself*
+# (each bullet Google generated). Source = the link that bullet cites.
+# Source type is a best-guess label — this is a PRD "Judgment" stage, so
+# treat "unknown" as "look at it yourself", not a bug.
+
+YOUTUBE_DOMAINS = {"youtube.com", "youtu.be"}
+DISCUSSION_DOMAINS = {
+    "reddit.com", "news.ycombinator.com", "quora.com",
+    "indiehackers.com", "stackoverflow.com",
+}
+ROUNDUP_SIGNALS = ("alternative", " vs ", "vs.", "best-", "top-", "review", "pricing")
 
 
 # --- tiny .env loader (no extra dependency needed) ---------------------
@@ -165,6 +179,84 @@ def brand_is_named(ai_overview_item: dict, brand_name: str) -> bool:
     return any(needle in h.lower() for h in haystacks)
 
 
+# --- stage 2.10: extract competitor + source ----------------------------
+
+def extract_competitor_name(element: dict) -> str | None:
+    """Pull the named tool out of one AI Overview bullet ("element").
+
+    Each bullet's own `title` is the named tool (DataForSEO puts it there
+    already bolded in the markdown). Falls back to a bold-markdown span if
+    `title` is missing for some reason.
+    """
+    title = (element.get("title") or "").strip()
+    if title:
+        # drop a trailing parenthetical like "(Free / Open-Source)"
+        return re.sub(r"\s*\([^)]*\)\s*$", "", title).strip()
+    text = element.get("markdown") or element.get("text") or ""
+    match = re.search(r"\*\*([^*]+)\*\*", text)
+    return match.group(1).strip() if match else None
+
+
+def element_sources(element: dict) -> list[dict]:
+    """All links cited by one bullet — its `references` and `links`, same shape."""
+    sources = []
+    for ref in element.get("references") or []:
+        sources.append({
+            "url": ref.get("url"),
+            "domain": ref.get("domain"),
+            "title": ref.get("title") or ref.get("source"),
+        })
+    for link in element.get("links") or []:
+        sources.append({
+            "url": link.get("url"),
+            "domain": link.get("domain"),
+            "title": link.get("title"),
+        })
+    return sources
+
+
+def classify_source_type(source: dict, competitor_name: str | None) -> str:
+    """
+    Stage 2.11 — best-guess label for where a citation came from:
+    vendor_blog | discussion_thread | third_party_roundup | youtube_video | unknown
+    """
+    domain = (source.get("domain") or "").lower()
+    url = (source.get("url") or "").lower()
+    title = (source.get("title") or "").lower()
+
+    if any(d in domain for d in YOUTUBE_DOMAINS):
+        return "youtube_video"
+    if any(d in domain for d in DISCUSSION_DOMAINS):
+        return "discussion_thread"
+    if competitor_name:
+        first_word = re.sub(r"[^a-z0-9]", "", competitor_name.lower().split()[0])
+        domain_token = re.sub(r"[^a-z0-9]", "", domain)
+        if first_word and domain_token and first_word in domain_token:
+            return "vendor_blog"
+    if any(s in url for s in ROUNDUP_SIGNALS) or any(s in title for s in ROUNDUP_SIGNALS):
+        return "third_party_roundup"
+    return "unknown"
+
+
+def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
+    """One entry per bullet in the AI Overview, skipping our own brand."""
+    competitors = []
+    for element in ai_overview_item.get("items") or []:
+        name = extract_competitor_name(element)
+        if not name or name.lower() == brand_name.lower():
+            continue
+        sources = element_sources(element)
+        primary = sources[0] if sources else {}
+        competitors.append({
+            "name": name,
+            "source_url": primary.get("url"),
+            "source_domain": primary.get("domain"),
+            "source_title": primary.get("title"),
+            "source_type": classify_source_type(primary, name),
+        })
+    return competitors
+
+
 def check_keyword(prompt: dict) -> dict:
     keyword = prompt["keyword"]
     api_response = call_dataforseo(keyword)
@@ -188,6 +280,7 @@ def check_keyword(prompt: dict) -> dict:
     asynchronous = (
         ai_overview_item.get("asynchronous_ai_overview") if ai_overview_item else None
     )
+    competitors = extract_competitors(ai_overview_item, BRAND_NAME) if ai_overview_item else []
 
     return {
         "prompt_id": prompt["prompt_id"],
@@ -199,6 +292,7 @@ def check_keyword(prompt: dict) -> dict:
         "overview_present": overview_present,
         "named": named,
         "asynchronous_ai_overview": asynchronous,
+        "competitors": competitors,
         "raw_response": api_response,
     }
 
@@ -244,13 +338,19 @@ def main() -> None:
         print(
             f"  [{keyword}] overview={overview_flag}  "
             f"{BRAND_NAME} named={named_flag}  "
+            f"competitors={len(result['competitors'])}  "
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
+        for c in result["competitors"]:
+            print(f"      - {c['name']:<30} [{c['source_type']}] {c['source_domain']}")
 
     print("\nSummary:")
     for r in results:
         flag = "⚠️  NAMED" if r["named"] else "ok"
-        print(f"  {r['keyword']:<35} overview={r['overview_present']!s:<6} {flag}")
+        print(
+            f"  {r['keyword']:<35} overview={r['overview_present']!s:<6} "
+            f"competitors={len(r['competitors']):<3} {flag}"
+        )
 
 
 if __name__ == "__main__":
