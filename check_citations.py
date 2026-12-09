@@ -55,8 +55,35 @@ DEPTH = 10
 # treat "unknown" as "look at it yourself", not a bug.
 
 YOUTUBE_SOURCE_NAMES = {"youtube"}
-DISCUSSION_SOURCE_NAMES = {"reddit", "hacker news", "quora", "stackoverflow", "indie hackers"}
-ROUNDUP_SIGNALS = ("alternative", " vs ", "vs.", "best ", "top ", "review", "comparison")
+
+DISCUSSION_SOURCE_NAMES = {
+    "reddit", "hacker news", "quora", "stackoverflow", "indie hackers",
+    "product hunt discussion", "dev.to", "hashnode", "designer news",
+}
+
+# Sites whose whole purpose is comparing/listing tools — classify as a
+# roundup no matter how the title is worded.
+KNOWN_ROUNDUP_SOURCES = {
+    "g2", "g2crowd", "capterra", "trustradius", "slant",
+    "alternativeto", "saashub", "product hunt",
+}
+
+ROUNDUP_SIGNALS = (
+    "alternative", " vs ", "vs.", "best ", "top ", "review", "comparison",
+    "compare", "guide", "picks", "roundup",
+)
+ROUNDUP_TITLE_PATTERNS = (
+    re.compile(r"\b\d+\s+(best|top)\b"),   # "12 Best Tella Alternatives", "Top 10 ..."
+    re.compile(r"\btop\s*\d+\b"),          # "Top10 ..."
+)
+
+SOURCE_TYPE_LABELS = {
+    "vendor_blog": "Vendor Blog",
+    "third_party_roundup": "Third-Party Roundup",
+    "discussion_thread": "Discussion Thread",
+    "youtube_video": "YouTube Video",
+    "unknown": "Unknown",
+}
 
 
 # --- tiny .env loader (no extra dependency needed) ---------------------
@@ -231,16 +258,17 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
 
 def classify_source_type(source_name: str | None, source_title: str | None, competitor_name: str) -> str:
     """
-    Stage 2.11 — best-guess label for where a citation came from:
-    vendor_blog | discussion_thread | third_party_roundup | youtube_video | unknown
-    This is a PRD "Judgment" stage — "unknown" means look at it yourself,
-    not a bug.
+    Stage 2.11 — best-guess label for where a citation came from. Returns
+    one of SOURCE_TYPE_LABELS' keys. This is a PRD "Judgment" stage —
+    "unknown" means look at it yourself, not a bug.
     """
     source_lower = (source_name or "").lower()
     title_lower = (source_title or "").lower()
 
     if any(y in source_lower for y in YOUTUBE_SOURCE_NAMES):
         return "youtube_video"
+    if any(s in source_lower for s in KNOWN_ROUNDUP_SOURCES):
+        return "third_party_roundup"
     if any(d in source_lower for d in DISCUSSION_SOURCE_NAMES):
         return "discussion_thread"
     # Exact match only (not substring) — "ScreenKite" must not match
@@ -248,6 +276,8 @@ def classify_source_type(source_name: str | None, source_title: str | None, comp
     if source_name and _norm(competitor_name) == _norm(source_name):
         return "vendor_blog"
     if any(sig in title_lower for sig in ROUNDUP_SIGNALS):
+        return "third_party_roundup"
+    if any(pattern.search(title_lower) for pattern in ROUNDUP_TITLE_PATTERNS):
         return "third_party_roundup"
     return "unknown"
 
@@ -259,7 +289,9 @@ def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
         for c in extract_competitors_from_element(element):
             if c["name"].lower() == brand_name.lower():
                 continue
-            c["source_type"] = classify_source_type(c["source_name"], c["source_title"], c["name"])
+            source_type = classify_source_type(c["source_name"], c["source_title"], c["name"])
+            c["source_type"] = source_type  # stable key — use this for filtering/grouping later
+            c["source_type_label"] = SOURCE_TYPE_LABELS[source_type]  # human-readable, for display
             competitors.append(c)
     return competitors
 
@@ -349,7 +381,7 @@ def main() -> None:
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
         for c in result["competitors"]:
-            print(f"      - {c['name']:<30} [{c['source_type']}] {c['source_name']}")
+            print(f"      - {c['name']:<30} [{c['source_type_label']}] {c['source_name']}")
 
     print("\nSummary:")
     for r in results:
