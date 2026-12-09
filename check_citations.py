@@ -54,12 +54,9 @@ DEPTH = 10
 # Source type is a best-guess label — this is a PRD "Judgment" stage, so
 # treat "unknown" as "look at it yourself", not a bug.
 
-YOUTUBE_DOMAINS = {"youtube.com", "youtu.be"}
-DISCUSSION_DOMAINS = {
-    "reddit.com", "news.ycombinator.com", "quora.com",
-    "indiehackers.com", "stackoverflow.com",
-}
-ROUNDUP_SIGNALS = ("alternative", " vs ", "vs.", "best-", "top-", "review", "pricing")
+YOUTUBE_SOURCE_NAMES = {"youtube"}
+DISCUSSION_SOURCE_NAMES = {"reddit", "hacker news", "quora", "stackoverflow", "indie hackers"}
+ROUNDUP_SIGNALS = ("alternative", " vs ", "vs.", "best ", "top ", "review", "comparison")
 
 
 # --- tiny .env loader (no extra dependency needed) ---------------------
@@ -180,80 +177,90 @@ def brand_is_named(ai_overview_item: dict, brand_name: str) -> bool:
 
 
 # --- stage 2.10: extract competitor + source ----------------------------
+#
+# Real DataForSEO shape (confirmed against a live response, not the
+# Playground sample): an "ai_overview_element"'s `title` is a SECTION
+# HEADING ("Quick Async Sharing & Cross-Device Recording"), not a tool
+# name. The actual named tools are bold spans inside that element's own
+# `markdown`, each written as a bullet: "- **Loom** : description...".
+#
+# Each bold name is followed by footnote markers like [[1]](url)[[2]](url).
+# Those URLs match, string-for-string, an entry in that same element's
+# `references` list — so we look the URL up there to get the citing
+# source's name/title. `domain` on every reference is just "google.com"
+# (DataForSEO wraps every link in a redirect), so it's useless for
+# classification; `references[].source` (a publisher name DataForSEO
+# already extracted, e.g. "Loom", "Zapier", "ScreenKite") is what we use
+# instead.
 
-def extract_competitor_name(element: dict) -> str | None:
-    """Pull the named tool out of one AI Overview bullet ("element").
-
-    Each bullet's own `title` is the named tool (DataForSEO puts it there
-    already bolded in the markdown). Falls back to a bold-markdown span if
-    `title` is missing for some reason.
-    """
-    title = (element.get("title") or "").strip()
-    if title:
-        # drop a trailing parenthetical like "(Free / Open-Source)"
-        return re.sub(r"\s*\([^)]*\)\s*$", "", title).strip()
-    text = element.get("markdown") or element.get("text") or ""
-    match = re.search(r"\*\*([^*]+)\*\*", text)
-    return match.group(1).strip() if match else None
+def _norm(s: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
-def element_sources(element: dict) -> list[dict]:
-    """All links cited by one bullet — its `references` and `links`, same shape."""
-    sources = []
-    for ref in element.get("references") or []:
-        sources.append({
-            "url": ref.get("url"),
-            "domain": ref.get("domain"),
-            "title": ref.get("title") or ref.get("source"),
+def extract_competitors_from_element(element: dict) -> list[dict]:
+    """Pull every "- **Name** : ..." bullet out of one ai_overview_element."""
+    if element.get("type") != "ai_overview_element":
+        return []  # skip section intros, video cards, closing CTA, etc.
+
+    markdown = element.get("markdown") or ""
+    refs_by_url = {ref.get("url"): ref for ref in (element.get("references") or [])}
+
+    competitors = []
+    for line in markdown.split("\n"):
+        line = line.strip()
+        if not line.startswith("-"):
+            continue
+        match = re.match(r"-\s*\*\*([^*]+)\*\*\s*:", line)
+        if not match:
+            continue  # bold text with no colon after it isn't a tool name
+        name = match.group(1).strip()
+
+        urls = re.findall(r"\]\((https?://[^)]+)\)", line)
+        cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
+        primary = cited_sources[0] if cited_sources else {}
+
+        competitors.append({
+            "name": name,
+            "source_name": primary.get("source"),
+            "source_title": primary.get("title"),
+            "source_url": primary.get("url"),
+            "all_cited_sources": [s.get("source") for s in cited_sources],
         })
-    for link in element.get("links") or []:
-        sources.append({
-            "url": link.get("url"),
-            "domain": link.get("domain"),
-            "title": link.get("title"),
-        })
-    return sources
+    return competitors
 
 
-def classify_source_type(source: dict, competitor_name: str | None) -> str:
+def classify_source_type(source_name: str | None, source_title: str | None, competitor_name: str) -> str:
     """
     Stage 2.11 — best-guess label for where a citation came from:
     vendor_blog | discussion_thread | third_party_roundup | youtube_video | unknown
+    This is a PRD "Judgment" stage — "unknown" means look at it yourself,
+    not a bug.
     """
-    domain = (source.get("domain") or "").lower()
-    url = (source.get("url") or "").lower()
-    title = (source.get("title") or "").lower()
+    source_lower = (source_name or "").lower()
+    title_lower = (source_title or "").lower()
 
-    if any(d in domain for d in YOUTUBE_DOMAINS):
+    if any(y in source_lower for y in YOUTUBE_SOURCE_NAMES):
         return "youtube_video"
-    if any(d in domain for d in DISCUSSION_DOMAINS):
+    if any(d in source_lower for d in DISCUSSION_SOURCE_NAMES):
         return "discussion_thread"
-    if competitor_name:
-        first_word = re.sub(r"[^a-z0-9]", "", competitor_name.lower().split()[0])
-        domain_token = re.sub(r"[^a-z0-9]", "", domain)
-        if first_word and domain_token and first_word in domain_token:
-            return "vendor_blog"
-    if any(s in url for s in ROUNDUP_SIGNALS) or any(s in title for s in ROUNDUP_SIGNALS):
+    # Exact match only (not substring) — "ScreenKite" must not match
+    # "Screen Studio" just because both start with "screen".
+    if source_name and _norm(competitor_name) == _norm(source_name):
+        return "vendor_blog"
+    if any(sig in title_lower for sig in ROUNDUP_SIGNALS):
         return "third_party_roundup"
     return "unknown"
 
 
 def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
-    """One entry per bullet in the AI Overview, skipping our own brand."""
+    """Every named tool across all bullets in the AI Overview, skipping our own brand."""
     competitors = []
     for element in ai_overview_item.get("items") or []:
-        name = extract_competitor_name(element)
-        if not name or name.lower() == brand_name.lower():
-            continue
-        sources = element_sources(element)
-        primary = sources[0] if sources else {}
-        competitors.append({
-            "name": name,
-            "source_url": primary.get("url"),
-            "source_domain": primary.get("domain"),
-            "source_title": primary.get("title"),
-            "source_type": classify_source_type(primary, name),
-        })
+        for c in extract_competitors_from_element(element):
+            if c["name"].lower() == brand_name.lower():
+                continue
+            c["source_type"] = classify_source_type(c["source_name"], c["source_title"], c["name"])
+            competitors.append(c)
     return competitors
 
 
@@ -342,7 +349,7 @@ def main() -> None:
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
         for c in result["competitors"]:
-            print(f"      - {c['name']:<30} [{c['source_type']}] {c['source_domain']}")
+            print(f"      - {c['name']:<30} [{c['source_type']}] {c['source_name']}")
 
     print("\nSummary:")
     for r in results:
