@@ -310,6 +310,21 @@ def _domain_root(domain: str | None) -> str:
     return _norm(domain.split(".")[0])
 
 
+def _split_bullet_names(name: str) -> list[str]:
+    """A bullet's headline sometimes names more than one tool, or tags the
+    name with a trailing descriptor Google added:
+      "Loom (Fast async videos & teams)"   -> ["Loom"]
+      "Cap / CapCut (Budget & social clips)" -> ["Cap", "CapCut"]
+      "Fluvid / Nimbus"                      -> ["Fluvid", "Nimbus"]
+    Strip any trailing "(...)" tag, then split on " / " if present.
+    """
+    cleaned = re.sub(r"\s*\([^()]*\)\s*$", "", name).strip()
+    if not cleaned:
+        cleaned = name.strip()  # degenerate case: name was ONLY "(...)"
+    parts = [p.strip() for p in cleaned.split("/")]
+    return [p for p in parts if p] or [name.strip()]
+
+
 def _parse_bullet_name(body: str) -> tuple[str | None, str | None]:
     """Pull the tool name (and its own inline url, if any) off the front of
     one bullet's text. Google formats these bullets at least three ways —
@@ -381,6 +396,8 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
             # else: prefix text differs from the link text — ambiguous,
             # leave `name` as the raw bold text rather than guess wrong.
 
+        names = _split_bullet_names(name)
+
         if inline_url:
             # The name's own link is the strongest, most specific signal
             # we have for THIS tool. Only trust a citation's source_name/
@@ -409,24 +426,31 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
             if host_match:
                 inline_domain = host_match.group(1)
 
-        competitors.append({
-            "name": name,
-            "source_name": primary.get("source"),
-            "source_title": primary.get("title"),
-            # non-negotiable field — always populate a usable URL. The
-            # inline link (when the bold name is itself a markdown link)
-            # wins: it's the tool's own direct link, so the url must match
-            # whichever source_type gets picked ("vendor_blog" uses this
-            # same inline link). Otherwise fall back to the footnote citation.
-            "source_url": inline_url or primary.get("url"),
-            "inline_domain": inline_domain,
-            "all_cited_sources": [s.get("source") for s in cited_sources],
-            # Weak but free real-tool signal: did ANYONE actually cite this
-            # name with its own link, anywhere (footnote or inline)? A real
-            # product almost always has one; a generic phrase Google bolded
-            # ("Built-in screen recorders") often has none of its own.
-            "has_citation": bool(inline_url or cited_sources),
-        })
+        # A bullet sometimes names more than one tool at once —
+        # "Loom (Fast async videos & teams)" or "Cap / CapCut (Budget &
+        # social clips)". Both get the SAME citation/url (they share one
+        # bullet), so emit one competitor record per name rather than one
+        # garbled name — this also lets a plain name like "Cap" match your
+        # known-competitor list again (the combined string never would).
+        for one_name in names:
+            competitors.append({
+                "name": one_name,
+                "source_name": primary.get("source"),
+                "source_title": primary.get("title"),
+                # non-negotiable field — always populate a usable URL. The
+                # inline link (when the bold name is itself a markdown link)
+                # wins: it's the tool's own direct link, so the url must match
+                # whichever source_type gets picked ("vendor_blog" uses this
+                # same inline link). Otherwise fall back to the footnote citation.
+                "source_url": inline_url or primary.get("url"),
+                "inline_domain": inline_domain,
+                "all_cited_sources": [s.get("source") for s in cited_sources],
+                # Weak but free real-tool signal: did ANYONE actually cite this
+                # name with its own link, anywhere (footnote or inline)? A real
+                # product almost always has one; a generic phrase Google bolded
+                # ("Built-in screen recorders") often has none of its own.
+                "has_citation": bool(inline_url or cited_sources),
+            })
     return competitors
 
 
