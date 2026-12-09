@@ -279,7 +279,12 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
             "name": name,
             "source_name": primary.get("source"),
             "source_title": primary.get("title"),
-            "source_url": primary.get("url"),
+            # non-negotiable field — always populate a usable URL. The
+            # inline link (when the bold name is itself a markdown link)
+            # wins: it's the tool's own direct link, so the url must match
+            # whichever source_type gets picked ("vendor_blog" uses this
+            # same inline link). Otherwise fall back to the footnote citation.
+            "source_url": inline_url or primary.get("url"),
             "inline_domain": inline_domain,
             "all_cited_sources": [s.get("source") for s in cited_sources],
         })
@@ -422,8 +427,11 @@ def main() -> None:
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
         for c in result["competitors"]:
-            display_source = c["source_name"] or c.get("inline_domain") or "?"
-            print(f"      - {c['name']:<30} [{c['source_type_label']}] {display_source}")
+            # the three non-negotiable fields for 2.10/2.11: name, source
+            # type, source url — always printed, even when a field is missing
+            url_display = c["source_url"] or "(no url found)"
+            print(f"      - {c['name']:<30} [{c['source_type_label']}]")
+            print(f"          {url_display}")
 
     print("\nSummary:")
     for r in results:
