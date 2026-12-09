@@ -1,0 +1,4 @@
+.env
+data/checks/
+__pycache__/
+*.pyc
