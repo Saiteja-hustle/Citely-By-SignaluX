@@ -231,7 +231,11 @@ def brand_is_named(ai_overview_item: dict, brand_name: str) -> bool:
     return any(needle in h.lower() for h in _collect_haystacks(ai_overview_item))
 
 
-def find_known_competitors(ai_overview_item: dict, competitor_names: list[str]) -> list[str]:
+def find_known_competitors(
+    ai_overview_item: dict,
+    competitor_names: list[str],
+    discovered_competitors: list[dict] | None = None,
+) -> list[dict]:
     """
     Which names from KNOWN_COMPETITORS show up in the VISIBLE answer text
     of this AI Overview? This is the reliable count — exact match against
@@ -241,12 +245,40 @@ def find_known_competitors(ai_overview_item: dict, competitor_names: list[str]) 
     competitor whose site merely wrote a comparison article elsewhere
     isn't "named as an alternative" here) — see _collect_haystacks().
 
+    Each match carries the three non-negotiable fields (name, source_type,
+    source_url) by reusing the discovery extraction's data when that same
+    name turned up there too. If a known name matched ONLY via the broad
+    text search — e.g. mentioned in the intro paragraph, never its own
+    bullet — there's no structured citation to attach, so those fields
+    come back None/"unknown" rather than a guess.
+
     Note: your own search keyword will often match too (e.g. searching
     "tella alternative" surfaces "Tella" in the answer's own framing
     text) — that's expected, not a bug; it's not a competitor citation.
     """
     haystacks_lower = [h.lower() for h in _collect_haystacks(ai_overview_item, include_references=False)]
-    return [name for name in competitor_names if any(name.lower() in h for h in haystacks_lower)]
+    discovered_by_name = {c["name"].lower(): c for c in (discovered_competitors or [])}
+
+    matches = []
+    for name in competitor_names:
+        if not any(name.lower() in h for h in haystacks_lower):
+            continue
+        found = discovered_by_name.get(name.lower())
+        if found:
+            matches.append({
+                "name": name,
+                "source_type": found["source_type"],
+                "source_type_label": found["source_type_label"],
+                "source_url": found["source_url"],
+            })
+        else:
+            matches.append({
+                "name": name,
+                "source_type": "unknown",
+                "source_type_label": SOURCE_TYPE_LABELS["unknown"],
+                "source_url": None,  # mentioned in running text, no distinct citation to point to
+            })
+    return matches
 
 
 # --- stage 2.10: extract competitor + source ----------------------------
@@ -429,7 +461,8 @@ def check_keyword(prompt: dict) -> dict:
     )
     competitors = extract_competitors(ai_overview_item, BRAND_NAME) if ai_overview_item else []
     known_competitors_named = (
-        find_known_competitors(ai_overview_item, KNOWN_COMPETITORS) if ai_overview_item else []
+        find_known_competitors(ai_overview_item, KNOWN_COMPETITORS, competitors)
+        if ai_overview_item else []
     )
 
     return {
@@ -493,14 +526,16 @@ def main() -> None:
             f"discovered={len(result['competitors'])}  "
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
-        if result["known_competitors_named"]:
-            print(f"      known: {', '.join(result['known_competitors_named'])}")
+        for c in result["known_competitors_named"]:
+            url_display = c["source_url"] or "(no url found)"
+            print(f"      known: {c['name']:<25} [{c['source_type_label']}]")
+            print(f"          {url_display}")
         for c in result["competitors"]:
             # the three non-negotiable fields for 2.10/2.11: name, source
             # type, source url — always printed, even when a field is missing
             url_display = c["source_url"] or "(no url found)"
             flag = "" if c["has_citation"] else "  ⚠️ no citation — might not be a real product"
-            print(f"      - {c['name']:<30} [{c['source_type_label']}]{flag}")
+            print(f"      discovered: {c['name']:<20} [{c['source_type_label']}]{flag}")
             print(f"          {url_display}")
 
     print("\nSummary:")
