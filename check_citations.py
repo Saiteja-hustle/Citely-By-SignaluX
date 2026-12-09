@@ -298,6 +298,11 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
             "source_url": inline_url or primary.get("url"),
             "inline_domain": inline_domain,
             "all_cited_sources": [s.get("source") for s in cited_sources],
+            # Weak but free real-tool signal: did ANYONE actually cite this
+            # name with its own link, anywhere (footnote or inline)? A real
+            # product almost always has one; a generic phrase Google bolded
+            # ("Built-in screen recorders") often has none of its own.
+            "has_citation": bool(inline_url or cited_sources),
         })
     return competitors
 
@@ -441,7 +446,8 @@ def main() -> None:
             # the three non-negotiable fields for 2.10/2.11: name, source
             # type, source url — always printed, even when a field is missing
             url_display = c["source_url"] or "(no url found)"
-            print(f"      - {c['name']:<30} [{c['source_type_label']}]")
+            flag = "" if c["has_citation"] else "  ⚠️ no citation — might not be a real product"
+            print(f"      - {c['name']:<30} [{c['source_type_label']}]{flag}")
             print(f"          {url_display}")
 
     print("\nSummary:")
