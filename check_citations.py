@@ -224,6 +224,14 @@ def _norm(s: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+def _domain_root(domain: str | None) -> str:
+    """'cap.so' -> 'cap', 'screenhance.io' -> 'screenhance' — strip the TLD
+    before comparing a bare domain to a tool name."""
+    if not domain:
+        return ""
+    return _norm(domain.split(".")[0])
+
+
 def extract_competitors_from_element(element: dict) -> list[dict]:
     """Pull every "- **Name** : ..." bullet out of one ai_overview_element."""
     if element.get("type") != "ai_overview_element":
@@ -237,26 +245,53 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
         line = line.strip()
         if not line.startswith("-"):
             continue
-        match = re.match(r"-\s*\*\*([^*]+)\*\*\s*:", line)
+        match = re.match(r"-\s*\*\*(.+?)\*\*\s*:", line)
         if not match:
             continue  # bold text with no colon after it isn't a tool name
-        name = match.group(1).strip()
+        raw_name = match.group(1).strip()
+
+        # Sometimes the bold tool name is itself a markdown link, e.g.
+        # "**[Cap](https://cap.so)** : ..." — pull out just the visible
+        # text, and remember the link as a direct (non-footnote) source.
+        inline_url = None
+        link_match = re.match(r"^\[([^\]]+)\]\((https?://[^)]+)\)$", raw_name)
+        if link_match:
+            name = link_match.group(1).strip()
+            inline_url = link_match.group(2)
+        else:
+            name = raw_name
 
         urls = re.findall(r"\]\((https?://[^)]+)\)", line)
         cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
         primary = cited_sources[0] if cited_sources else {}
+
+        # If the bold name links straight to the tool's own domain, that's
+        # stronger evidence of "vendor's own page" than whatever footnote
+        # happened to come first — surface it separately so classification
+        # can use it even when it didn't show up in references[].
+        inline_domain = None
+        if inline_url:
+            host_match = re.match(r"https?://(?:www\.)?([^/]+)", inline_url)
+            if host_match:
+                inline_domain = host_match.group(1)
 
         competitors.append({
             "name": name,
             "source_name": primary.get("source"),
             "source_title": primary.get("title"),
             "source_url": primary.get("url"),
+            "inline_domain": inline_domain,
             "all_cited_sources": [s.get("source") for s in cited_sources],
         })
     return competitors
 
 
-def classify_source_type(source_name: str | None, source_title: str | None, competitor_name: str) -> str:
+def classify_source_type(
+    source_name: str | None,
+    source_title: str | None,
+    competitor_name: str,
+    inline_domain: str | None = None,
+) -> str:
     """
     Stage 2.11 — best-guess label for where a citation came from. Returns
     one of SOURCE_TYPE_LABELS' keys. This is a PRD "Judgment" stage —
@@ -264,6 +299,7 @@ def classify_source_type(source_name: str | None, source_title: str | None, comp
     """
     source_lower = (source_name or "").lower()
     title_lower = (source_title or "").lower()
+    name_norm = _norm(competitor_name)
 
     if any(y in source_lower for y in YOUTUBE_SOURCE_NAMES):
         return "youtube_video"
@@ -271,9 +307,12 @@ def classify_source_type(source_name: str | None, source_title: str | None, comp
         return "third_party_roundup"
     if any(d in source_lower for d in DISCUSSION_SOURCE_NAMES):
         return "discussion_thread"
-    # Exact match only (not substring) — "ScreenKite" must not match
-    # "Screen Studio" just because both start with "screen".
-    if source_name and _norm(competitor_name) == _norm(source_name):
+    # The bold tool name itself links straight to its own domain
+    # ("**[Cap](https://cap.so)**") — strongest vendor-blog signal there is.
+    if inline_domain and _domain_root(inline_domain) == name_norm:
+        return "vendor_blog"
+    # source is a human name ("Loom") OR a bare domain ("cap.so") — check both.
+    if source_name and (_norm(source_name) == name_norm or _domain_root(source_name) == name_norm):
         return "vendor_blog"
     if any(sig in title_lower for sig in ROUNDUP_SIGNALS):
         return "third_party_roundup"
@@ -289,7 +328,9 @@ def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
         for c in extract_competitors_from_element(element):
             if c["name"].lower() == brand_name.lower():
                 continue
-            source_type = classify_source_type(c["source_name"], c["source_title"], c["name"])
+            source_type = classify_source_type(
+                c["source_name"], c["source_title"], c["name"], c.get("inline_domain")
+            )
             c["source_type"] = source_type  # stable key — use this for filtering/grouping later
             c["source_type_label"] = SOURCE_TYPE_LABELS[source_type]  # human-readable, for display
             competitors.append(c)
@@ -381,7 +422,8 @@ def main() -> None:
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
         for c in result["competitors"]:
-            print(f"      - {c['name']:<30} [{c['source_type_label']}] {c['source_name']}")
+            display_source = c["source_name"] or c.get("inline_domain") or "?"
+            print(f"      - {c['name']:<30} [{c['source_type_label']}] {display_source}")
 
     print("\nSummary:")
     for r in results:
