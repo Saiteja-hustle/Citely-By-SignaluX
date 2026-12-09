@@ -115,9 +115,19 @@ def call_dataforseo(keyword: str) -> dict:
 # --- parsing the response ----------------------------------------------
 
 def extract_ai_overview_item(api_response: dict) -> dict | None:
-    """Return the 'ai_overview' item from the response, or None if absent."""
+    """Return the 'ai_overview' item from the response, or None if absent.
+
+    The real DataForSEO API wraps each call's result inside a "tasks" array
+    (api_response["tasks"][0]["result"][0]["items"]). The Playground's "copy
+    JSON" button shows only that inner task object, without the "tasks"
+    wrapper (api_response["result"][0]["items"]) — which is the shape the
+    earlier hand-pasted examples had. Support both shapes.
+    """
     try:
-        items = api_response["result"][0]["items"]
+        if "tasks" in api_response:
+            items = api_response["tasks"][0]["result"][0]["items"]
+        else:
+            items = api_response["result"][0]["items"]
     except (KeyError, IndexError, TypeError):
         return None
     for item in items:
@@ -159,9 +169,18 @@ def check_keyword(prompt: dict) -> dict:
     keyword = prompt["keyword"]
     api_response = call_dataforseo(keyword)
 
-    status_code = api_response.get("status_code")
-    status_message = api_response.get("status_message")
-    cost = api_response.get("cost")
+    # Prefer the per-task status/cost (inside "tasks"[0]) over the top-level
+    # batch summary — with one task per call they're usually identical, but
+    # the per-task value is the one that's actually correct if they ever differ.
+    if "tasks" in api_response:
+        task = (api_response.get("tasks") or [{}])[0]
+        status_code = task.get("status_code")
+        status_message = task.get("status_message")
+        cost = task.get("cost")
+    else:
+        status_code = api_response.get("status_code")
+        status_message = api_response.get("status_message")
+        cost = api_response.get("cost")
 
     ai_overview_item = extract_ai_overview_item(api_response)
     overview_present = ai_overview_item is not None
