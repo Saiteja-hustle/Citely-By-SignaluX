@@ -245,21 +245,32 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
         line = line.strip()
         if not line.startswith("-"):
             continue
-        match = re.match(r"-\s*\*\*(.+?)\*\*\s*:", line)
+        # [^*] (not .+?) means this can never cross into a LATER bold
+        # span — .+? backtracked past a bullet with no colon right after
+        # its first "**...**" and swallowed a second, unrelated bold term
+        # on the same line (caused the "AutoZoom[AutoZoom](url)" bug).
+        match = re.match(r"-\s*\*\*([^*]+)\*\*\s*:", line)
         if not match:
             continue  # bold text with no colon after it isn't a tool name
         raw_name = match.group(1).strip()
 
-        # Sometimes the bold tool name is itself a markdown link, e.g.
-        # "**[Cap](https://cap.so)** : ..." — pull out just the visible
-        # text, and remember the link as a direct (non-footnote) source.
+        # The bold text sometimes isn't plain ("Loom"), but has a markdown
+        # link embedded somewhere inside it. Two shapes seen so far:
+        #   "[Cap](https://cap.so)"              -> whole thing is the link
+        #   "AutoZoom[AutoZoom](https://...)"    -> name repeated, then linked
+        # In both, take the link's visible text as the name (it matches,
+        # or is the only text there is) and keep its url as inline_url.
+        name = raw_name
         inline_url = None
-        link_match = re.match(r"^\[([^\]]+)\]\((https?://[^)]+)\)$", raw_name)
-        if link_match:
-            name = link_match.group(1).strip()
-            inline_url = link_match.group(2)
-        else:
-            name = raw_name
+        embedded_link = re.search(r"\[([^\]]+)\]\((https?://[^)]+)\)", raw_name)
+        if embedded_link:
+            link_text, link_url = embedded_link.group(1).strip(), embedded_link.group(2)
+            prefix = raw_name[:embedded_link.start()].strip()
+            if not prefix or _norm(prefix) == _norm(link_text):
+                name = link_text
+                inline_url = link_url
+            # else: prefix text differs from the link text — ambiguous,
+            # leave `name` as the raw bold text rather than guess wrong.
 
         urls = re.findall(r"\]\((https?://[^)]+)\)", line)
         cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
