@@ -381,8 +381,22 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
             # else: prefix text differs from the link text — ambiguous,
             # leave `name` as the raw bold text rather than guess wrong.
 
-        urls = re.findall(r"\]\((https?://[^)]+)\)", line)
-        cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
+        if inline_url:
+            # The name's own link is the strongest, most specific signal
+            # we have for THIS tool. Only trust a citation's source_name/
+            # title if it's citing that exact url — a different citation
+            # mentioned elsewhere in the same bullet's prose (e.g. "...in a
+            # Reddit thread, users said...") can be about something else
+            # entirely. Attributing ITS type to a different url printed as
+            # source_url decouples the two (the OpenScreen/FocuSee bug:
+            # source_url pointed at the tool's own page, but source_type
+            # was borrowed from an unrelated Reddit/YouTube mention in the
+            # same sentence).
+            matched_ref = refs_by_url.get(inline_url)
+            cited_sources = [matched_ref] if matched_ref else []
+        else:
+            urls = re.findall(r"\]\((https?://[^)]+)\)", line)
+            cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
         primary = cited_sources[0] if cited_sources else {}
 
         # If the bold name links straight to the tool's own domain, that's
@@ -437,29 +451,56 @@ def classify_source_type(
         return "third_party_roundup"
     if any(d in source_lower for d in DISCUSSION_SOURCE_NAMES):
         return "discussion_thread"
+    def _is_vendor_match(other_norm: str) -> bool:
+        """Exact match, or a close partial (e.g. domain root "screenhance"
+        for competitor "Screenhance Studio" — same vendor, shortened name).
+        Length-guarded so short names like "Cap" don't partial-match
+        unrelated longer strings."""
+        if not other_norm:
+            return False
+        if other_norm == name_norm:
+            return True
+        return len(other_norm) >= 4 and (
+            name_norm.startswith(other_norm) or other_norm.startswith(name_norm)
+        )
+
     # The bold tool name itself links straight to its own domain
     # ("**[Cap](https://cap.so)**") — strongest vendor-blog signal there is.
-    if inline_domain and _domain_root(inline_domain) == name_norm:
+    if inline_domain and _is_vendor_match(_domain_root(inline_domain)):
         return "vendor_blog"
-    # source is a human name ("Loom") OR a bare domain ("cap.so") — check both,
-    # exact match or a close partial (e.g. source "Screenhance" citing
-    # competitor "Screenhance Studio" — same vendor, shortened source name).
-    # Length-guarded so short names like "Cap" don't partial-match unrelated
-    # longer strings.
+    # source is a human name ("Loom") OR a bare domain ("cap.so") — check both.
     if source_name:
         source_norm = _norm(source_name)
         domain_root = _domain_root(source_name)
-        close_partial = (
-            len(source_norm) >= 4
-            and (name_norm.startswith(source_norm) or source_norm.startswith(name_norm))
-        )
-        if source_norm == name_norm or domain_root == name_norm or close_partial:
+        if _is_vendor_match(source_norm) or _is_vendor_match(domain_root):
             return "vendor_blog"
     if any(sig in title_lower for sig in ROUNDUP_SIGNALS):
         return "third_party_roundup"
     if any(pattern.search(title_lower) for pattern in ROUNDUP_TITLE_PATTERNS):
         return "third_party_roundup"
     return "unknown"
+
+
+def resolve_google_redirect(url: str | None, timeout: int = 5) -> str | None:
+    """DataForSEO citation urls are Google's own click-tracking redirect
+    wrapper ("google.com/goto?url=...&gsessionid=..."), tied to that one
+    live search session — that's why `domain` is always "google.com" and
+    why pasting one of these links later doesn't open anything. Try to
+    follow it to the real destination right away, while the session may
+    still be live. A failed or blocked resolve just falls back to the
+    wrapped url (not fatal) — it was already "no independent url" before
+    this, so this can only make things better, never worse.
+    """
+    if not url or "google.com/goto" not in url:
+        return url
+    try:
+        resp = requests.get(url, timeout=timeout, allow_redirects=True)
+        final_url = resp.url
+        if final_url and "google.com/goto" not in final_url:
+            return final_url
+    except requests.RequestException:
+        pass
+    return url
 
 
 def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
@@ -469,12 +510,33 @@ def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
         for c in extract_competitors_from_element(element):
             if c["name"].lower() == brand_name.lower():
                 continue
-            source_type = classify_source_type(
-                c["source_name"], c["source_title"], c["name"], c.get("inline_domain")
-            )
-            c["source_type"] = source_type  # stable key — use this for filtering/grouping later
-            c["source_type_label"] = SOURCE_TYPE_LABELS[source_type]  # human-readable, for display
             competitors.append(c)
+
+    # Resolve each distinct citation url once — unwraps Google's redirect
+    # to the real page where possible, so links are actually clickable and
+    # (as a side effect) domain-based vendor_blog matching gets a real
+    # domain to compare against instead of always seeing "google.com".
+    url_cache: dict[str, str | None] = {}
+    for c in competitors:
+        raw_url = c["source_url"]
+        if not raw_url:
+            continue
+        if raw_url not in url_cache:
+            url_cache[raw_url] = resolve_google_redirect(raw_url)
+        resolved = url_cache[raw_url]
+        if resolved and resolved != raw_url:
+            c["source_url"] = resolved
+            host_match = re.match(r"https?://(?:www\.)?([^/]+)", resolved)
+            if host_match:
+                c["inline_domain"] = host_match.group(1)
+
+    for c in competitors:
+        source_type = classify_source_type(
+            c["source_name"], c["source_title"], c["name"], c.get("inline_domain")
+        )
+        c["source_type"] = source_type  # stable key — use this for filtering/grouping later
+        c["source_type_label"] = SOURCE_TYPE_LABELS[source_type]  # human-readable, for display
+
     return competitors
 
 
