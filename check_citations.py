@@ -310,8 +310,42 @@ def _domain_root(domain: str | None) -> str:
     return _norm(domain.split(".")[0])
 
 
+def _parse_bullet_name(body: str) -> tuple[str | None, str | None]:
+    """Pull the tool name (and its own inline url, if any) off the front of
+    one bullet's text. Google formats these bullets at least three ways —
+    confirmed by comparing real responses for the same brand across runs:
+
+      A) "[Name](url) **:** description"   — name is a plain markdown link,
+         only the colon is bold (most common in the "screen studio
+         alternative" response)
+      B) "**Name:** description"           — bold wraps the name AND colon
+         together (e.g. "**Cap:**")
+      C) "**Name** : description"          — bold wraps the name only, the
+         colon sits outside it (e.g. "**Loom** :", the shape the first fix
+         was built around)
+
+    Shape A was missing before this fix — it made competitors=0 look like
+    an empty AI Overview when really it just used link-style bullets
+    instead of bold-style ones.
+    """
+    # Shape A — name is a markdown link, optionally followed by 0-2 "*"
+    # around the colon (covers "[Cap](url) :" with no bold too).
+    m = re.match(r"\[([^\]]+)\]\((https?://[^)]+)\)\s*\*{0,2}\s*:\s*\*{0,2}", body)
+    if m:
+        return m.group(1).strip(), m.group(2)
+    # Shape B — colon sits inside the bold span: "**Name:**"
+    m = re.match(r"\*\*([^*]+?):\*\*", body)
+    if m:
+        return m.group(1).strip(), None
+    # Shape C — colon sits outside the bold span: "**Name** :"
+    m = re.match(r"\*\*([^*]+)\*\*\s*:", body)
+    if m:
+        return m.group(1).strip(), None
+    return None, None
+
+
 def extract_competitors_from_element(element: dict) -> list[dict]:
-    """Pull every "- **Name** : ..." bullet out of one ai_overview_element."""
+    """Pull every "- <Name> : ..." bullet out of one ai_overview_element."""
     if element.get("type") != "ai_overview_element":
         return []  # skip section intros, video cards, closing CTA, etc.
 
@@ -323,30 +357,27 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
         line = line.strip()
         if not line.startswith("-"):
             continue
-        # [^*] (not .+?) means this can never cross into a LATER bold
-        # span — .+? backtracked past a bullet with no colon right after
-        # its first "**...**" and swallowed a second, unrelated bold term
-        # on the same line (caused the "AutoZoom[AutoZoom](url)" bug).
-        match = re.match(r"-\s*\*\*([^*]+)\*\*\s*:", line)
-        if not match:
-            continue  # bold text with no colon after it isn't a tool name
-        raw_name = match.group(1).strip()
+        body = line[1:].strip()
+        raw_name, inline_url = _parse_bullet_name(body)
+        if raw_name is None:
+            continue  # this bullet isn't a "name: description" line
 
-        # The bold text sometimes isn't plain ("Loom"), but has a markdown
-        # link embedded somewhere inside it. Two shapes seen so far:
+        # The bold/link text sometimes isn't plain ("Loom"), but has a
+        # markdown link embedded somewhere inside it (bold-wrapped shapes
+        # only — shape A already extracted name+url cleanly). Two forms
+        # seen so far:
         #   "[Cap](https://cap.so)"              -> whole thing is the link
         #   "AutoZoom[AutoZoom](https://...)"    -> name repeated, then linked
         # In both, take the link's visible text as the name (it matches,
         # or is the only text there is) and keep its url as inline_url.
         name = raw_name
-        inline_url = None
         embedded_link = re.search(r"\[([^\]]+)\]\((https?://[^)]+)\)", raw_name)
         if embedded_link:
             link_text, link_url = embedded_link.group(1).strip(), embedded_link.group(2)
             prefix = raw_name[:embedded_link.start()].strip()
             if not prefix or _norm(prefix) == _norm(link_text):
                 name = link_text
-                inline_url = link_url
+                inline_url = inline_url or link_url
             # else: prefix text differs from the link text — ambiguous,
             # leave `name` as the raw bold text rather than guess wrong.
 
@@ -410,9 +441,20 @@ def classify_source_type(
     # ("**[Cap](https://cap.so)**") — strongest vendor-blog signal there is.
     if inline_domain and _domain_root(inline_domain) == name_norm:
         return "vendor_blog"
-    # source is a human name ("Loom") OR a bare domain ("cap.so") — check both.
-    if source_name and (_norm(source_name) == name_norm or _domain_root(source_name) == name_norm):
-        return "vendor_blog"
+    # source is a human name ("Loom") OR a bare domain ("cap.so") — check both,
+    # exact match or a close partial (e.g. source "Screenhance" citing
+    # competitor "Screenhance Studio" — same vendor, shortened source name).
+    # Length-guarded so short names like "Cap" don't partial-match unrelated
+    # longer strings.
+    if source_name:
+        source_norm = _norm(source_name)
+        domain_root = _domain_root(source_name)
+        close_partial = (
+            len(source_norm) >= 4
+            and (name_norm.startswith(source_norm) or source_norm.startswith(name_norm))
+        )
+        if source_norm == name_norm or domain_root == name_norm or close_partial:
+            return "vendor_blog"
     if any(sig in title_lower for sig in ROUNDUP_SIGNALS):
         return "third_party_roundup"
     if any(pattern.search(title_lower) for pattern in ROUNDUP_TITLE_PATTERNS):
