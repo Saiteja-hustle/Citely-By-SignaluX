@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""
+Phase 3 — deterministic page-fetch step (Tj's refinement to the PRD's
+Phase 3 plan, agreed as the right call this thread).
+
+The PRD's stages 3.2-3.4 would reason from citation *metadata* alone
+(title/domain/source name) plus a retrieved rubric chunk. Tj's own
+refinement: don't do that — add a deterministic step that actually
+fetches and reads the real content of each cited URL, so the LLM's
+reasoning (stage 3.4) is grounded in the real page, not just its title.
+
+This script is that one deterministic step, built and tested before any
+reasoning-generation code (per the handoff's own stated order: vector
+store first, then page-fetch, then reasoning). It does nothing
+probabilistic — no LLM call lives here. It:
+
+    1. Reads every citation's source_url out of data/checks/*.json
+       (the same files check_citations.py already writes — this script
+       doesn't change that pipeline, it reads its output).
+    2. Fetches each URL once, with a real browser User-Agent (a bare
+       "python-requests" UA gets blocked by a lot of real sites).
+    3. Extracts the page's actual readable text — not the raw HTML, not
+       just the title — via trafilatura, built for exactly this.
+    4. Caches the result by URL under data/pages/, so a second run only
+       fetches new citations. Same "second run changes nothing" pattern
+       as the second brain's tools/ingest.py and this repo's own
+       recurrence check.
+
+Stage 3.2 (retrieve the matching rubric chunk) and 3.4 (draft the
+reasoning) read this cache's text alongside the vector store's retrieval
+— neither of them re-fetches a page themselves.
+
+Usage:
+    python3 fetch_page.py <url>              # fetch one URL, print the result
+    python3 fetch_page.py --from-checks       # fetch every new citation URL
+                                               # found in data/checks/*.json
+    python3 fetch_page.py --from-checks --refresh   # ignore the cache, re-fetch all
+"""
+
+import hashlib
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+try:
+    import trafilatura
+except ImportError:
+    trafilatura = None  # degrade to a plain-text fallback below, never crash on import
+
+BASE_DIR = Path(__file__).parent
+CHECKS_DIR = BASE_DIR / "data" / "checks"
+PAGES_DIR = BASE_DIR / "data" / "pages"
+
+# A real desktop Chrome UA. Several real vendor/roundup sites 403 or serve
+# a bot-wall page to the default "python-requests/x.y" UA — this is the
+# one deterministic, no-judgment fix for that, not a stealth measure.
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+TIMEOUT = 15
+MIN_WORDS = 40  # below this, treat it as "nothing readable here", not a false "ok"
+
+
+def _cache_key(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+
+
+def _cache_path(url: str) -> Path:
+    return PAGES_DIR / f"{_cache_key(url)}.json"
+
+
+def _extract_text(html: str, url: str) -> tuple[str | None, str | None]:
+    """(title, text) — the page's real readable content, boilerplate
+    (nav, footer, cookie banners, related-article rails) stripped out.
+    trafilatura is purpose-built for this; if it isn't installed, fall
+    back to a crude but dependency-free strip so this never hard-fails.
+    """
+    if trafilatura is not None:
+        text = trafilatura.extract(html, url=url, include_comments=False, include_tables=False)
+        meta = trafilatura.extract_metadata(html)
+        title = meta.title if meta else None
+        return title, text
+
+    # Fallback: no trafilatura available — strip tags with the stdlib only.
+    import re
+    from html.parser import HTMLParser
+
+    class _Strip(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.chunks: list[str] = []
+            self.skip = 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style", "nav", "footer", "header"):
+                self.skip += 1
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style", "nav", "footer", "header") and self.skip:
+                self.skip -= 1
+
+        def handle_data(self, data):
+            if not self.skip:
+                self.chunks.append(data)
+
+    parser = _Strip()
+    parser.feed(html)
+    text = re.sub(r"\s+", " ", " ".join(parser.chunks)).strip()
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+    title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else None
+    return title, text or None
+
+
+def fetch_page(url: str, timeout: int = TIMEOUT) -> dict:
+    """Fetch one URL and extract its real page text, deterministically.
+    Never raises — a failure is recorded in the returned dict (ok: False,
+    error: ...) so a batch run over many citations never stops partway.
+    """
+    result = {
+        "url": url,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "ok": False,
+        "status_code": None,
+        "resolved_url": None,
+        "title": None,
+        "text": None,
+        "word_count": 0,
+        "error": None,
+    }
+    try:
+        resp = requests.get(
+            url, timeout=timeout, headers={"User-Agent": USER_AGENT}, allow_redirects=True
+        )
+        result["status_code"] = resp.status_code
+        result["resolved_url"] = resp.url
+        if resp.status_code >= 400:
+            result["error"] = f"http {resp.status_code}"
+            return result
+        title, text = _extract_text(resp.text, resp.url)
+        word_count = len(text.split()) if text else 0
+        if not text or word_count < MIN_WORDS:
+            result["error"] = f"no readable content extracted ({word_count} words)"
+            result["title"] = title
+            return result
+        result.update(ok=True, title=title, text=text, word_count=word_count)
+        return result
+    except requests.RequestException as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+        return result
+
+
+def fetch_page_cached(url: str, refresh: bool = False) -> dict:
+    """fetch_page(), but skip the real request entirely when this URL's
+    result is already cached — same idempotence rule as tools/ingest.py
+    in the second brain: a second run on the same input changes nothing.
+    """
+    path = _cache_path(url)
+    if not refresh and path.exists():
+        cached = json.loads(path.read_text())
+        cached["_from_cache"] = True
+        return cached
+    result = fetch_page(url)
+    PAGES_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
+    return result
+
+
+def _citation_urls_from_checks() -> set[str]:
+    """Every source_url that's shown up in a saved check, competitors and
+    known_competitors_named both, deduped. Reads check_citations.py's own
+    output — never re-derives it.
+    """
+    urls: set[str] = set()
+    for path in sorted(CHECKS_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        for key in ("competitors", "known_competitors_named"):
+            for c in data.get(key) or []:
+                url = c.get("source_url")
+                if url:
+                    urls.add(url)
+    return urls
+
+
+def _run_from_checks(refresh: bool) -> None:
+    urls = sorted(_citation_urls_from_checks())
+    if not urls:
+        print("no citation source_urls found in data/checks/*.json — run check_citations.py first")
+        return
+    fetched, cached, failed = 0, 0, 0
+    for url in urls:
+        result = fetch_page_cached(url, refresh=refresh)
+        if result.get("_from_cache"):
+            cached += 1
+            status = "cached"
+        elif result["ok"]:
+            fetched += 1
+            status = f"ok ({result['word_count']} words)"
+        else:
+            failed += 1
+            status = f"FAILED — {result['error']}"
+        print(f"  {status:40s} {url}")
+    print(f"\n{len(urls)} citation urls: {fetched} fetched, {cached} already cached, {failed} failed")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__)
+        sys.exit(1)
+    if args[0] == "--from-checks":
+        _run_from_checks(refresh="--refresh" in args)
+        return
+    result = fetch_page(args[0])
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
