@@ -243,6 +243,7 @@ def find_known_competitors(
     ai_overview_item: dict,
     competitor_names: list[str],
     discovered_competitors: list[dict] | None = None,
+    keyword: str | None = None,
 ) -> list[dict]:
     """
     Which names from KNOWN_COMPETITORS show up in the VISIBLE answer text
@@ -260,17 +261,25 @@ def find_known_competitors(
     bullet — there's no structured citation to attach, so those fields
     come back None/"unknown" rather than a guess.
 
-    Note: your own search keyword will often match too (e.g. searching
-    "tella alternative" surfaces "Tella" in the answer's own framing
-    text) — that's expected, not a bug; it's not a competitor citation.
+    Your own search keyword will often match too (e.g. searching "tella
+    alternative" surfaces "Tella" in the answer's own framing text) —
+    that's expected, not a bug; it's not a competitor citation. Flagged via
+    is_search_keyword so callers can tell "no citation, might be a real
+    gap" apart from "no citation because this is just the word you
+    searched for" instead of printing both the same way.
     """
     haystacks_lower = [h.lower() for h in _collect_haystacks(ai_overview_item, include_references=False)]
     discovered_by_name = {c["name"].lower(): c for c in (discovered_competitors or [])}
+    keyword_norm = _norm(keyword) if keyword else ""
 
     matches = []
     for name in competitor_names:
         if not any(name.lower() in h for h in haystacks_lower):
             continue
+        name_norm = _norm(name)
+        # length-guarded so a short known-competitor name can't false-positive
+        # against an unrelated keyword that happens to contain those letters
+        is_search_keyword = bool(keyword_norm) and len(name_norm) >= 3 and name_norm in keyword_norm
         found = discovered_by_name.get(name.lower())
         if found:
             matches.append({
@@ -278,6 +287,7 @@ def find_known_competitors(
                 "source_type": found["source_type"],
                 "source_type_label": found["source_type_label"],
                 "source_url": found["source_url"],
+                "is_search_keyword": is_search_keyword,
             })
         else:
             matches.append({
@@ -285,6 +295,7 @@ def find_known_competitors(
                 "source_type": "unknown",
                 "source_type_label": SOURCE_TYPE_LABELS["unknown"],
                 "source_url": None,  # mentioned in running text, no distinct citation to point to
+                "is_search_keyword": is_search_keyword,
             })
     return matches
 
@@ -634,7 +645,7 @@ def check_keyword(prompt: dict) -> dict:
     )
     competitors = extract_competitors(ai_overview_item, BRAND_NAME, keyword) if ai_overview_item else []
     known_competitors_named = (
-        find_known_competitors(ai_overview_item, KNOWN_COMPETITORS, competitors)
+        find_known_competitors(ai_overview_item, KNOWN_COMPETITORS, competitors, keyword)
         if ai_overview_item else []
     )
 
@@ -700,7 +711,12 @@ def main() -> None:
             f"cost=${result['cost']}  -> saved to {path.name}"
         )
         for c in result["known_competitors_named"]:
-            url_display = c["source_url"] or "(no url found)"
+            if c["source_url"]:
+                url_display = c["source_url"]
+            elif c.get("is_search_keyword"):
+                url_display = "(same as search keyword — not a competitor citation)"
+            else:
+                url_display = "(no url found)"
             print(f"      known: {c['name']:<25} [{c['source_type_label']}]")
             print(f"          {url_display}")
         for c in result["competitors"]:
