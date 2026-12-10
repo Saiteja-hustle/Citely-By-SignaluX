@@ -329,7 +329,7 @@ def _split_bullet_names(name: str) -> list[str]:
 
 def _parse_bullet_name(body: str) -> tuple[str | None, str | None]:
     """Pull the tool name (and its own inline url, if any) off the front of
-    one bullet's text. Google formats these bullets at least three ways —
+    one bullet's text. Google formats these bullets several ways —
     confirmed by comparing real responses for the same brand across runs:
 
       A) "[Name](url) **:** description"   — name is a plain markdown link,
@@ -340,16 +340,29 @@ def _parse_bullet_name(body: str) -> tuple[str | None, str | None]:
       C) "**Name** : description"          — bold wraps the name only, the
          colon sits outside it (e.g. "**Loom** :", the shape the first fix
          was built around)
+      D) "Name[Name](url) : description"   — plain name text immediately
+         re-wrapped as a link to itself, no bold at all (seen in Google's
+         "asynchronous_ai_overview" response format — "Screen Studio
+         [Screen Studio](url) :"). Shape A with an echoed prefix.
 
     Shape A was missing before this fix — it made competitors=0 look like
     an empty AI Overview when really it just used link-style bullets
-    instead of bold-style ones.
+    instead of bold-style ones. Shape D was missing too — a whole run
+    came back 100% "no citation" because every bullet used this format
+    and _parse_bullet_name only recognized bullets starting with "[" or
+    "**" — this one starts with plain text, so every bullet was silently
+    skipped rather than parsed.
     """
-    # Shape A — name is a markdown link, optionally followed by 0-2 "*"
-    # around the colon (covers "[Cap](url) :" with no bold too).
-    m = re.match(r"\[([^\]]+)\]\((https?://[^)]+)\)\s*\*{0,2}\s*:\s*\*{0,2}", body)
+    # Shape A/D — an optional plain-text prefix (echoing the name, or
+    # empty), then the name as a markdown link, then the colon. Only
+    # trust the prefix when it's empty or matches the link text — a
+    # prefix that says something ELSE is ambiguous, don't guess.
+    m = re.match(r"([^\[\n]*?)\[([^\]]+)\]\((https?://[^)]+)\)\s*\*{0,2}\s*:\s*\*{0,2}", body)
     if m:
-        return m.group(1).strip(), m.group(2)
+        prefix, link_text, url = m.group(1).strip(), m.group(2).strip(), m.group(3)
+        if not prefix or _norm(prefix) == _norm(link_text):
+            return link_text, url
+        # else: fall through — ambiguous, don't guess which name is real.
     # Shape B — colon sits inside the bold span: "**Name:**"
     m = re.match(r"\*\*([^*]+?):\*\*", body)
     if m:
@@ -359,6 +372,24 @@ def _parse_bullet_name(body: str) -> tuple[str | None, str | None]:
     if m:
         return m.group(1).strip(), None
     return None, None
+
+
+def _parse_multi_bold_names(body: str) -> list[str] | None:
+    """A bullet sometimes names two+ tools with SEPARATE bold spans joined
+    by a connector word, not a single bold/linked name:
+      "**OBS Studio** and **Cap** : description"
+    _parse_bullet_name's Shape C only grabs the first bold span ("OBS
+    Studio"), silently losing "Cap" and the rest of the sentence shifts
+    out of place. Detected separately so both names come back cleanly,
+    sharing the one citation the whole bullet has (handled the same way
+    extract_competitors_from_element already shares one citation across
+    names from a "/"- or "&"-joined bullet).
+    """
+    m = re.match(r"^((?:\*\*[^*]+\*\*\s*(?:,|and|&|/)\s*)+\*\*[^*]+\*\*)\s*:", body)
+    if not m:
+        return None
+    names = re.findall(r"\*\*([^*]+)\*\*", m.group(1))
+    return [n.strip() for n in names if n.strip()] or None
 
 
 def extract_competitors_from_element(element: dict) -> list[dict]:
@@ -375,6 +406,27 @@ def extract_competitors_from_element(element: dict) -> list[dict]:
         if not line.startswith("-"):
             continue
         body = line[1:].strip()
+
+        multi_names = _parse_multi_bold_names(body)
+        if multi_names is not None:
+            # "**A** and **B** : description" — two+ separately-bolded
+            # names sharing one bullet, no individual link for either.
+            # Same footnote-citation lookup as the single-name path below.
+            urls = re.findall(r"\]\((https?://[^)]+)\)", line)
+            cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
+            primary = cited_sources[0] if cited_sources else {}
+            for one_name in multi_names:
+                competitors.append({
+                    "name": one_name,
+                    "source_name": primary.get("source"),
+                    "source_title": primary.get("title"),
+                    "source_url": primary.get("url"),
+                    "inline_domain": None,
+                    "all_cited_sources": [s.get("source") for s in cited_sources],
+                    "has_citation": bool(cited_sources),
+                })
+            continue
+
         raw_name, inline_url = _parse_bullet_name(body)
         if raw_name is None:
             continue  # this bullet isn't a "name: description" line
