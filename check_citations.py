@@ -577,12 +577,18 @@ def extract_competitors(ai_overview_item: dict, brand_name: str, keyword: str) -
 
     competitors: list[dict] = []
     seen_names: set[str] = set()
+    # (normalized name, the competitor dict already added for it) — lets a
+    # later near-duplicate name ("Telestream ScreenFlow 10" after
+    # "ScreenFlow") get folded into the entry already there instead of
+    # appearing as a second, separate product.
+    seen_norms: list[tuple[str, dict]] = []
+
     for raw in raw_competitors:
         name = (raw.get("name") or "").strip()
         if not name or _is_own_brand(name, brand_name):
             continue
         if name.lower() in seen_names:
-            continue  # the model occasionally repeats a name across two mentions — first wins
+            continue  # exact repeat of a name already seen — first wins
         seen_names.add(name.lower())
 
         source_url = raw.get("source_url")
@@ -590,11 +596,40 @@ def extract_competitors(ai_overview_item: dict, brand_name: str, keyword: str) -
             source_url = None  # never trust a url the model didn't copy verbatim from the list
 
         source_type = raw.get("source_type")
-        if source_type not in _VALID_SOURCE_TYPES:
+        if source_type not in _VALID_SOURCE_TYPES or source_url is None:
+            # no citation to back it up — never show a type ("YouTube Video",
+            # "Vendor Blog") next to "no url found": a type claim with
+            # nothing behind it is exactly as unsupported as a guessed url
             source_type = "unknown"
 
         matched = candidates_by_url.get(source_url) if source_url else None
-        competitors.append({
+
+        name_norm = _norm(name)
+        # Same length-guard as _is_vendor_match: only treat this as the SAME
+        # product as one already added when one normalized name is a real
+        # substring of the other, both at least 4 chars — so short names
+        # ("Cap", "OBS") can't swallow an unrelated longer one, and
+        # "Telestream ScreenFlow 10" folds into an already-added "ScreenFlow"
+        # instead of appearing as a second, separate product.
+        existing_dup = next(
+            (c for norm, c in seen_norms
+             if len(name_norm) >= 4 and len(norm) >= 4 and (name_norm in norm or norm in name_norm)),
+            None,
+        )
+        if existing_dup is not None:
+            # Don't drop a real citation just because the name it came in
+            # under lost the merge — if the entry already on file has no
+            # url yet and this mention does, upgrade it in place.
+            if existing_dup["source_url"] is None and source_url is not None:
+                existing_dup["source_url"] = source_url
+                existing_dup["source_name"] = matched.get("source") if matched else None
+                existing_dup["source_title"] = matched.get("title") if matched else None
+                existing_dup["has_citation"] = True
+                existing_dup["source_type"] = source_type
+                existing_dup["source_type_label"] = SOURCE_TYPE_LABELS[source_type]
+            continue
+
+        c = {
             "name": name,
             "source_name": matched.get("source") if matched else None,
             "source_title": matched.get("title") if matched else None,
@@ -604,7 +639,9 @@ def extract_competitors(ai_overview_item: dict, brand_name: str, keyword: str) -
             "has_citation": source_url is not None,
             "source_type": source_type,
             "source_type_label": SOURCE_TYPE_LABELS[source_type],
-        })
+        }
+        competitors.append(c)
+        seen_norms.append((name_norm, c))
 
     # Resolve each distinct citation url once — unwraps Google's redirect
     # to the real page where possible, so links are actually clickable.
