@@ -35,7 +35,12 @@ import requests
 BASE_DIR = Path(__file__).parent
 PROMPTS_FILE = BASE_DIR / "data" / "prompts.json"
 CHECKS_DIR = BASE_DIR / "data" / "checks"
+REPORT_FILE = BASE_DIR / "data" / "report.json"  # stand-in for the Report table — just a started_at for now
 ENV_FILE = BASE_DIR / ".env"
+
+# Cadence (stages 2.12/2.13): daily for the report's first 7 days, weekly
+# after. The number here IS the switch point — change it in one place.
+CADENCE_SWITCH_DAY = 7
 
 API_URL = "https://api.dataforseo.com/v3/serp/google/organic/live/advanced"
 
@@ -763,10 +768,59 @@ def save_check(result: dict) -> Path:
     return out_path
 
 
+# --- stages 2.12/2.13: daily, then weekly, cadence ----------------------
+#
+# One gate, checked once per run — not per keyword, the PRD treats this as
+# a pipeline-level switch ("2.12-2.13: Wrap 2.6-2.11 in a scheduled job").
+# The switch is automatic ("the switch happens on schedule, no manual
+# trigger") and applies ONLY to the unattended scheduled trigger — a run
+# you kick off yourself (locally, or GitHub's "Run workflow" button) always
+# goes ahead, because that's an explicit ask, not the cadence deciding for
+# you. Detected via TRIGGER_EVENT_NAME, which the workflow sets to GitHub's
+# own github.event_name ("schedule" for cron, "workflow_dispatch" for the
+# button) — absent entirely for a local run, which also always goes ahead.
+
+def _load_or_create_report_start(path: Path) -> date:
+    """The stand-in Report row: just a started_at date, created once on
+    the very first run anywhere (locally or in CI) and read from then on.
+    Day 0 of the cadence is whatever day this file first gets written."""
+    if path.exists():
+        data = json.loads(path.read_text())
+        return datetime.strptime(data["started_at"], "%Y-%m-%d").date()
+    today = datetime.now(timezone.utc).date()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"started_at": today.strftime("%Y-%m-%d")}, indent=2))
+    return today
+
+
+def _cadence_decision(report_started_at: date, today: date, event_name: str | None) -> tuple[bool, str]:
+    """(should_run, reason) — reason always printed, so a skipped scheduled
+    run shows up in the GitHub Actions log, not as silence."""
+    if event_name != "schedule":
+        return True, "manual run — cadence gate doesn't apply"
+    days_elapsed = (today - report_started_at).days
+    if days_elapsed < CADENCE_SWITCH_DAY:
+        return True, f"daily cadence — day {days_elapsed} of the first {CADENCE_SWITCH_DAY}"
+    if days_elapsed % 7 == 0:
+        return True, f"weekly cadence — day {days_elapsed}, matches the report's start weekday"
+    next_in = 7 - (days_elapsed % 7)
+    return False, f"weekly cadence active — day {days_elapsed}, next run in {next_in} day(s)"
+
+
 # --- main ----------------------------------------------------------------
 
 def main() -> None:
     load_env(ENV_FILE)
+
+    report_started_at = _load_or_create_report_start(REPORT_FILE)
+    today = datetime.now(timezone.utc).date()
+    should_run, reason = _cadence_decision(
+        report_started_at, today, os.environ.get("TRIGGER_EVENT_NAME")
+    )
+    print(f"Cadence: {reason}")
+    if not should_run:
+        return
+
     prompts = load_prompts()
 
     print(f"Checking {len(prompts)} tracked keyword(s) against '{BRAND_NAME}'...\n")

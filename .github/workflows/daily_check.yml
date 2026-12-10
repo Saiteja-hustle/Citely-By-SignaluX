@@ -6,8 +6,12 @@ name: Daily AI Overview check
 # own runner is thrown away after each run, so without this commit step
 # tomorrow's run would see no history at all.
 #
-# Stage 2.13 (the switch to weekly after day 7) isn't in this file yet —
-# this schedule stays daily until that's built on top of it.
+# Stage 2.13 (switch to weekly after day 7) lives inside check_citations.py
+# itself, not here — this file still fires every day at 13:00 UTC, but the
+# script checks TRIGGER_EVENT_NAME below and, once the report is a week
+# old, actually runs the API calls only once every 7 days when triggered by
+# that schedule. A manual "Run workflow" click always goes through, cadence
+# or not.
 
 on:
   schedule:
@@ -38,13 +42,14 @@ jobs:
           DATAFORSEO_LOGIN: ${{ secrets.DATAFORSEO_LOGIN }}
           DATAFORSEO_PASSWORD: ${{ secrets.DATAFORSEO_PASSWORD }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TRIGGER_EVENT_NAME: ${{ github.event_name }}
         run: python3 check_citations.py
 
       - name: Commit today's check files
         run: |
           git config user.name "citely-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add data/checks/
+          git add data/checks/ data/report.json
           if git diff --cached --quiet; then
             echo "No new check files to commit"
           else
