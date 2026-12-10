@@ -313,15 +313,17 @@ def _domain_root(domain: str | None) -> str:
 def _split_bullet_names(name: str) -> list[str]:
     """A bullet's headline sometimes names more than one tool, or tags the
     name with a trailing descriptor Google added:
-      "Loom (Fast async videos & teams)"   -> ["Loom"]
-      "Cap / CapCut (Budget & social clips)" -> ["Cap", "CapCut"]
-      "Fluvid / Nimbus"                      -> ["Fluvid", "Nimbus"]
-    Strip any trailing "(...)" tag, then split on " / " if present.
+      "Loom (Fast async videos & teams)"      -> ["Loom"]
+      "Cap / CapCut (Budget & social clips)"  -> ["Cap", "CapCut"]
+      "Fluvid / Nimbus"                        -> ["Fluvid", "Nimbus"]
+      "OBS Studio & Cap"                       -> ["OBS Studio", "Cap"]
+    Strip any trailing "(...)" tag first (its own "&", if any, is just
+    descriptive text, not a second product), then split on "/" or "&".
     """
     cleaned = re.sub(r"\s*\([^()]*\)\s*$", "", name).strip()
     if not cleaned:
         cleaned = name.strip()  # degenerate case: name was ONLY "(...)"
-    parts = [p.strip() for p in cleaned.split("/")]
+    parts = [p.strip() for p in re.split(r"\s*[/&]\s*", cleaned)]
     return [p for p in parts if p] or [name.strip()]
 
 
@@ -527,6 +529,46 @@ def resolve_google_redirect(url: str | None, timeout: int = 5) -> str | None:
     return url
 
 
+def _extract_prose_links(markdown: str, refs_by_url: dict) -> dict[str, dict]:
+    """
+    Pull every "[Name](url)" link directly out of plain prose markdown —
+    specifically the ai_overview item's OWN lead-paragraph markdown field,
+    which is a SEPARATE field from any bullet inside its "items" elements
+    (extract_competitors_from_element handles those). Real example pulled
+    from a live response: the lead paragraph read "...include [OpenScreen]
+    (url), [Cap](url), [Recordly](url)..." — Cap had a link right there,
+    even though Cap's own bullet further down ("**Cap:** Open-source
+    screen recorder...") had no link or citation at all. That's not a bug
+    in the bullet extraction — Google genuinely gave that one sentence no
+    source — it's a second, separate place citations can live that we
+    weren't looking at.
+
+    Skips footnote markers like "[1]" (link text is just digits) — those
+    point at the same reference list, not a competitor name. Google's own
+    "Highlight start"/"Highlight end" markup has no url attached, so the
+    link regex already excludes it.
+
+    Returns {name: {...}} keyed by the link's visible text (first
+    occurrence wins), same exact-url-match discipline as the bullet
+    extractor: only trust a reference that cites THIS exact url, never
+    borrow an unrelated one from elsewhere in the paragraph.
+    """
+    found: dict[str, dict] = {}
+    for m in re.finditer(r"(!?)\[([^\]]+)\]\((https?://[^)]+)\)", markdown or ""):
+        is_image, name, url = m.group(1), m.group(2).strip(), m.group(3)
+        if is_image or not name or name.isdigit() or name in found:
+            continue
+        matched_ref = refs_by_url.get(url) or {}
+        host_match = re.match(r"https?://(?:www\.)?([^/]+)", url)
+        found[name] = {
+            "source_url": url,
+            "inline_domain": host_match.group(1) if host_match else None,
+            "source_name": matched_ref.get("source"),
+            "source_title": matched_ref.get("title"),
+        }
+    return found
+
+
 def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
     """Every named tool across all bullets in the AI Overview, skipping our own brand."""
     competitors = []
@@ -535,6 +577,52 @@ def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
             if c["name"].lower() == brand_name.lower():
                 continue
             competitors.append(c)
+
+    # The ai_overview item itself carries its OWN lead-paragraph markdown
+    # and its OWN references[] — a separate field from any element's.
+    # Backfill the non-negotiable url/type fields ONLY when a bullet-level
+    # name is missing them (never override a bullet's own citation — that
+    # one is about that exact tool specifically, more specific than a
+    # summary-line mention), and add any name that only ever shows up in
+    # the summary line, never expanded into its own bullet.
+    top_refs_by_url = {
+        ref.get("url"): ref for ref in (ai_overview_item.get("references") or [])
+    }
+    # The top-level markdown field is the ENTIRE answer concatenated — lead
+    # paragraph, every bullet (duplicated from "items"), and trailing junk
+    # (related-video cards with images/view-counts, closing follow-up
+    # questions). Scanning all of it finds links that aren't competitor
+    # names at all (a citation mentioned mid-bullet, e.g. "[Reddit r/macapps]
+    # (url) thread", a video thumbnail's "![...](url)"). The lead paragraph
+    # is reliably just the FIRST "\n\n"-separated chunk — real sections
+    # start with a "\n\n### " heading, video/closing junk comes after a
+    # later blank line — so only that chunk is safe to scan blind.
+    lead_paragraph = (ai_overview_item.get("markdown") or "").split("\n\n", 1)[0]
+    top_level_links = _extract_prose_links(lead_paragraph, top_refs_by_url)
+    by_name = {c["name"].lower(): c for c in competitors}
+    for name, link_info in top_level_links.items():
+        if name.lower() == brand_name.lower():
+            continue
+        existing = by_name.get(name.lower())
+        if existing:
+            if not existing.get("source_url"):
+                existing["source_url"] = link_info["source_url"]
+                existing["inline_domain"] = link_info["inline_domain"]
+                existing["source_name"] = existing["source_name"] or link_info["source_name"]
+                existing["source_title"] = existing["source_title"] or link_info["source_title"]
+                existing["has_citation"] = True
+        else:
+            new_c = {
+                "name": name,
+                "source_name": link_info["source_name"],
+                "source_title": link_info["source_title"],
+                "source_url": link_info["source_url"],
+                "inline_domain": link_info["inline_domain"],
+                "all_cited_sources": [link_info["source_name"]] if link_info["source_name"] else [],
+                "has_citation": True,
+            }
+            competitors.append(new_c)
+            by_name[name.lower()] = new_c
 
     # Resolve each distinct citation url once — unwraps Google's redirect
     # to the real page where possible, so links are actually clickable and
