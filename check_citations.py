@@ -24,7 +24,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import anthropic
@@ -620,6 +620,86 @@ def extract_competitors(ai_overview_item: dict, brand_name: str, keyword: str) -
     return competitors
 
 
+# --- stage 2.14: recurrence check ---------------------------------------
+#
+# "Has this same gap shown up in an earlier Check row" — a flag, not a new
+# table (PRD 2.14: Writes: "(a flag)"). Reads the saved check files already
+# sitting in data/checks/ — those ARE the Check-table history for now — and
+# tags each competitor with whether it showed up on an earlier day within
+# the window, never guessing at days that were never actually checked.
+
+RECURRENCE_WINDOW_DAYS = 7
+
+
+def _parse_check_date(path: Path) -> date | None:
+    """promptN_YYYY-MM-DD.json -> that date. None for anything that
+    doesn't match, so a stray file in data/checks/ can't crash the scan."""
+    m = re.search(r"_(\d{4}-\d{2}-\d{2})\.json$", path.name)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _load_prior_days_competitor_names(
+    prompt_id: int, before_date: date, window_days: int = RECURRENCE_WINDOW_DAYS
+) -> dict:
+    """
+    Every competitor name (known + discovered) that showed up for this
+    prompt on each of the window_days calendar days strictly BEFORE
+    before_date. Returns {date: {name_lower, ...}} — one entry per day that
+    actually HAS a saved check. A day with no run just isn't a key here,
+    so it's never mistaken for "checked and nothing recurred."
+    """
+    window_start = before_date - timedelta(days=window_days)
+    by_day: dict = {}
+    for path in CHECKS_DIR.glob(f"prompt{prompt_id}_*.json"):
+        check_date = _parse_check_date(path)
+        if not check_date or not (window_start <= check_date < before_date):
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        names = set()
+        for c in data.get("known_competitors_named") or []:
+            names.add(c["name"].lower())
+        for c in data.get("competitors") or []:
+            names.add(c["name"].lower())
+        by_day[check_date] = names
+    return by_day
+
+
+def _tag_recurrence(competitors: list[dict], prior_days: dict) -> None:
+    """Mutates each competitor dict in place. recurring = this name showed
+    up on at least one earlier checked day in the window. recurrence_days
+    = how many of those checked days ("4 of 5", not "4 of 7" — a day with
+    no run doesn't count against it). recurrence_checked_days = how many
+    days actually had a saved check, so "0 of 0" reads as no history yet,
+    not as "never recurs"."""
+    for c in competitors:
+        name_lower = c["name"].lower()
+        hit_days = sum(1 for names in prior_days.values() if name_lower in names)
+        c["recurring"] = hit_days > 0
+        c["recurrence_days"] = hit_days
+        c["recurrence_checked_days"] = len(prior_days)
+
+
+def _recurrence_display(c: dict) -> str:
+    """Printed suffix for the recurrence flag. Blank when there's no prior
+    history yet (first run, or this prompt's first week) — "0/0" would
+    read as "never recurs," which isn't true, it just hasn't been checked
+    before."""
+    checked = c.get("recurrence_checked_days", 0)
+    if checked == 0:
+        return ""
+    if c.get("recurring"):
+        return f"  [recurring {c['recurrence_days']}/{checked} days]"
+    return f"  [new — not seen in last {checked} day(s)]"
+
+
 def check_keyword(prompt: dict) -> dict:
     keyword = prompt["keyword"]
     api_response = call_dataforseo(keyword)
@@ -648,6 +728,13 @@ def check_keyword(prompt: dict) -> dict:
         find_known_competitors(ai_overview_item, KNOWN_COMPETITORS, competitors, keyword)
         if ai_overview_item else []
     )
+
+    # Stage 2.14 — tag each name with whether it showed up on an earlier
+    # checked day within the window, before this run gets saved as today's.
+    today = datetime.now(timezone.utc).date()
+    prior_days = _load_prior_days_competitor_names(prompt["prompt_id"], today)
+    _tag_recurrence(competitors, prior_days)
+    _tag_recurrence(known_competitors_named, prior_days)
 
     return {
         "prompt_id": prompt["prompt_id"],
@@ -717,14 +804,14 @@ def main() -> None:
                 url_display = "(same as search keyword — not a competitor citation)"
             else:
                 url_display = "(no url found)"
-            print(f"      known: {c['name']:<25} [{c['source_type_label']}]")
+            print(f"      known: {c['name']:<25} [{c['source_type_label']}]{_recurrence_display(c)}")
             print(f"          {url_display}")
         for c in result["competitors"]:
             # the three non-negotiable fields for 2.10/2.11: name, source
             # type, source url — always printed, even when a field is missing
             url_display = c["source_url"] or "(no url found)"
             flag = "" if c["has_citation"] else "  ⚠️ no citation — might not be a real product"
-            print(f"      discovered: {c['name']:<20} [{c['source_type_label']}]{flag}")
+            print(f"      discovered: {c['name']:<20} [{c['source_type_label']}]{flag}{_recurrence_display(c)}")
             print(f"          {url_display}")
 
     print("\nSummary:")
