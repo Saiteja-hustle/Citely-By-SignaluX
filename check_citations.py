@@ -569,12 +569,25 @@ def _extract_prose_links(markdown: str, refs_by_url: dict) -> dict[str, dict]:
     return found
 
 
+def _is_own_brand(name: str, brand_name: str) -> bool:
+    """Exact match, or the brand name as a substring — catches Google
+    bolding its own tool with extra words tacked on, e.g. brand
+    "CursorClip" showing up in a bullet as "CursorClip Video Bitrate &
+    File Size Calculator". Length-guarded like the vendor-match check so
+    a short brand name can't accidentally match an unrelated competitor.
+    """
+    name_norm, brand_norm = name.lower(), brand_name.lower()
+    if name_norm == brand_norm:
+        return True
+    return len(brand_norm) >= 4 and brand_norm in name_norm
+
+
 def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
     """Every named tool across all bullets in the AI Overview, skipping our own brand."""
     competitors = []
     for element in ai_overview_item.get("items") or []:
         for c in extract_competitors_from_element(element):
-            if c["name"].lower() == brand_name.lower():
+            if _is_own_brand(c["name"], brand_name):
                 continue
             competitors.append(c)
 
@@ -601,7 +614,7 @@ def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
     top_level_links = _extract_prose_links(lead_paragraph, top_refs_by_url)
     by_name = {c["name"].lower(): c for c in competitors}
     for name, link_info in top_level_links.items():
-        if name.lower() == brand_name.lower():
+        if _is_own_brand(name, brand_name):
             continue
         existing = by_name.get(name.lower())
         if existing:
