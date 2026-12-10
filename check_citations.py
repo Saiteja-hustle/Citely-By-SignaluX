@@ -27,6 +27,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import anthropic
 import requests
 
 # --- config -----------------------------------------------------------
@@ -59,6 +60,13 @@ LANGUAGE_CODE = "en"
 DEVICE = "desktop"
 OS = "macos"
 DEPTH = 10
+
+# Stages 2.10/2.11 (competitor + source extraction, source-type classification)
+# run through this model instead of regex. Haiku is plenty for "read this
+# paragraph, point at a citation from this closed list" — it's a reading
+# task, not a reasoning task. Override via env if you want to try a
+# different one.
+ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 
 # --- stage 2.10/2.11 classification rules -------------------------------
 # Competitor = a tool/domain *named inside the AI Overview answer itself*
@@ -310,204 +318,6 @@ def _domain_root(domain: str | None) -> str:
     return _norm(domain.split(".")[0])
 
 
-def _split_bullet_names(name: str) -> list[str]:
-    """A bullet's headline sometimes names more than one tool, or tags the
-    name with a trailing descriptor Google added:
-      "Loom (Fast async videos & teams)"      -> ["Loom"]
-      "Cap / CapCut (Budget & social clips)"  -> ["Cap", "CapCut"]
-      "Fluvid / Nimbus"                        -> ["Fluvid", "Nimbus"]
-      "OBS Studio & Cap"                       -> ["OBS Studio", "Cap"]
-    Strip any trailing "(...)" tag first (its own "&", if any, is just
-    descriptive text, not a second product), then split on "/" or "&".
-    """
-    cleaned = re.sub(r"\s*\([^()]*\)\s*$", "", name).strip()
-    if not cleaned:
-        cleaned = name.strip()  # degenerate case: name was ONLY "(...)"
-    parts = [p.strip() for p in re.split(r"\s*[/&]\s*", cleaned)]
-    return [p for p in parts if p] or [name.strip()]
-
-
-def _parse_bullet_name(body: str) -> tuple[str | None, str | None]:
-    """Pull the tool name (and its own inline url, if any) off the front of
-    one bullet's text. Google formats these bullets several ways —
-    confirmed by comparing real responses for the same brand across runs:
-
-      A) "[Name](url) **:** description"   — name is a plain markdown link,
-         only the colon is bold (most common in the "screen studio
-         alternative" response)
-      B) "**Name:** description"           — bold wraps the name AND colon
-         together (e.g. "**Cap:**")
-      C) "**Name** : description"          — bold wraps the name only, the
-         colon sits outside it (e.g. "**Loom** :", the shape the first fix
-         was built around)
-      D) "Name[Name](url) : description"   — plain name text immediately
-         re-wrapped as a link to itself, no bold at all (seen in Google's
-         "asynchronous_ai_overview" response format — "Screen Studio
-         [Screen Studio](url) :"). Shape A with an echoed prefix.
-
-    Shape A was missing before this fix — it made competitors=0 look like
-    an empty AI Overview when really it just used link-style bullets
-    instead of bold-style ones. Shape D was missing too — a whole run
-    came back 100% "no citation" because every bullet used this format
-    and _parse_bullet_name only recognized bullets starting with "[" or
-    "**" — this one starts with plain text, so every bullet was silently
-    skipped rather than parsed.
-    """
-    # Shape A/D — an optional plain-text prefix (echoing the name, or
-    # empty), then the name as a markdown link, then the colon. Only
-    # trust the prefix when it's empty or matches the link text — a
-    # prefix that says something ELSE is ambiguous, don't guess.
-    m = re.match(r"([^\[\n]*?)\[([^\]]+)\]\((https?://[^)]+)\)\s*\*{0,2}\s*:\s*\*{0,2}", body)
-    if m:
-        prefix, link_text, url = m.group(1).strip(), m.group(2).strip(), m.group(3)
-        if not prefix or _norm(prefix) == _norm(link_text):
-            return link_text, url
-        # else: fall through — ambiguous, don't guess which name is real.
-    # Shape B — colon sits inside the bold span: "**Name:**"
-    m = re.match(r"\*\*([^*]+?):\*\*", body)
-    if m:
-        return m.group(1).strip(), None
-    # Shape C — colon sits outside the bold span: "**Name** :"
-    m = re.match(r"\*\*([^*]+)\*\*\s*:", body)
-    if m:
-        return m.group(1).strip(), None
-    return None, None
-
-
-def _parse_multi_bold_names(body: str) -> list[str] | None:
-    """A bullet sometimes names two+ tools with SEPARATE bold spans joined
-    by a connector word, not a single bold/linked name:
-      "**OBS Studio** and **Cap** : description"
-    _parse_bullet_name's Shape C only grabs the first bold span ("OBS
-    Studio"), silently losing "Cap" and the rest of the sentence shifts
-    out of place. Detected separately so both names come back cleanly,
-    sharing the one citation the whole bullet has (handled the same way
-    extract_competitors_from_element already shares one citation across
-    names from a "/"- or "&"-joined bullet).
-    """
-    m = re.match(r"^((?:\*\*[^*]+\*\*\s*(?:,|and|&|/)\s*)+\*\*[^*]+\*\*)\s*:", body)
-    if not m:
-        return None
-    names = re.findall(r"\*\*([^*]+)\*\*", m.group(1))
-    return [n.strip() for n in names if n.strip()] or None
-
-
-def extract_competitors_from_element(element: dict) -> list[dict]:
-    """Pull every "- <Name> : ..." bullet out of one ai_overview_element."""
-    if element.get("type") != "ai_overview_element":
-        return []  # skip section intros, video cards, closing CTA, etc.
-
-    markdown = element.get("markdown") or ""
-    refs_by_url = {ref.get("url"): ref for ref in (element.get("references") or [])}
-
-    competitors = []
-    for line in markdown.split("\n"):
-        line = line.strip()
-        if not line.startswith("-"):
-            continue
-        body = line[1:].strip()
-
-        multi_names = _parse_multi_bold_names(body)
-        if multi_names is not None:
-            # "**A** and **B** : description" — two+ separately-bolded
-            # names sharing one bullet, no individual link for either.
-            # Same footnote-citation lookup as the single-name path below.
-            urls = re.findall(r"\]\((https?://[^)]+)\)", line)
-            cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
-            primary = cited_sources[0] if cited_sources else {}
-            for one_name in multi_names:
-                competitors.append({
-                    "name": one_name,
-                    "source_name": primary.get("source"),
-                    "source_title": primary.get("title"),
-                    "source_url": primary.get("url"),
-                    "inline_domain": None,
-                    "all_cited_sources": [s.get("source") for s in cited_sources],
-                    "has_citation": bool(cited_sources),
-                })
-            continue
-
-        raw_name, inline_url = _parse_bullet_name(body)
-        if raw_name is None:
-            continue  # this bullet isn't a "name: description" line
-
-        # The bold/link text sometimes isn't plain ("Loom"), but has a
-        # markdown link embedded somewhere inside it (bold-wrapped shapes
-        # only — shape A already extracted name+url cleanly). Two forms
-        # seen so far:
-        #   "[Cap](https://cap.so)"              -> whole thing is the link
-        #   "AutoZoom[AutoZoom](https://...)"    -> name repeated, then linked
-        # In both, take the link's visible text as the name (it matches,
-        # or is the only text there is) and keep its url as inline_url.
-        name = raw_name
-        embedded_link = re.search(r"\[([^\]]+)\]\((https?://[^)]+)\)", raw_name)
-        if embedded_link:
-            link_text, link_url = embedded_link.group(1).strip(), embedded_link.group(2)
-            prefix = raw_name[:embedded_link.start()].strip()
-            if not prefix or _norm(prefix) == _norm(link_text):
-                name = link_text
-                inline_url = inline_url or link_url
-            # else: prefix text differs from the link text — ambiguous,
-            # leave `name` as the raw bold text rather than guess wrong.
-
-        names = _split_bullet_names(name)
-
-        if inline_url:
-            # The name's own link is the strongest, most specific signal
-            # we have for THIS tool. Only trust a citation's source_name/
-            # title if it's citing that exact url — a different citation
-            # mentioned elsewhere in the same bullet's prose (e.g. "...in a
-            # Reddit thread, users said...") can be about something else
-            # entirely. Attributing ITS type to a different url printed as
-            # source_url decouples the two (the OpenScreen/FocuSee bug:
-            # source_url pointed at the tool's own page, but source_type
-            # was borrowed from an unrelated Reddit/YouTube mention in the
-            # same sentence).
-            matched_ref = refs_by_url.get(inline_url)
-            cited_sources = [matched_ref] if matched_ref else []
-        else:
-            urls = re.findall(r"\]\((https?://[^)]+)\)", line)
-            cited_sources = [refs_by_url[u] for u in urls if u in refs_by_url]
-        primary = cited_sources[0] if cited_sources else {}
-
-        # If the bold name links straight to the tool's own domain, that's
-        # stronger evidence of "vendor's own page" than whatever footnote
-        # happened to come first — surface it separately so classification
-        # can use it even when it didn't show up in references[].
-        inline_domain = None
-        if inline_url:
-            host_match = re.match(r"https?://(?:www\.)?([^/]+)", inline_url)
-            if host_match:
-                inline_domain = host_match.group(1)
-
-        # A bullet sometimes names more than one tool at once —
-        # "Loom (Fast async videos & teams)" or "Cap / CapCut (Budget &
-        # social clips)". Both get the SAME citation/url (they share one
-        # bullet), so emit one competitor record per name rather than one
-        # garbled name — this also lets a plain name like "Cap" match your
-        # known-competitor list again (the combined string never would).
-        for one_name in names:
-            competitors.append({
-                "name": one_name,
-                "source_name": primary.get("source"),
-                "source_title": primary.get("title"),
-                # non-negotiable field — always populate a usable URL. The
-                # inline link (when the bold name is itself a markdown link)
-                # wins: it's the tool's own direct link, so the url must match
-                # whichever source_type gets picked ("vendor_blog" uses this
-                # same inline link). Otherwise fall back to the footnote citation.
-                "source_url": inline_url or primary.get("url"),
-                "inline_domain": inline_domain,
-                "all_cited_sources": [s.get("source") for s in cited_sources],
-                # Weak but free real-tool signal: did ANYONE actually cite this
-                # name with its own link, anywhere (footnote or inline)? A real
-                # product almost always has one; a generic phrase Google bolded
-                # ("Built-in screen recorders") often has none of its own.
-                "has_citation": bool(inline_url or cited_sources),
-            })
-    return competitors
-
-
 def classify_source_type(
     source_name: str | None,
     source_title: str | None,
@@ -581,46 +391,6 @@ def resolve_google_redirect(url: str | None, timeout: int = 5) -> str | None:
     return url
 
 
-def _extract_prose_links(markdown: str, refs_by_url: dict) -> dict[str, dict]:
-    """
-    Pull every "[Name](url)" link directly out of plain prose markdown —
-    specifically the ai_overview item's OWN lead-paragraph markdown field,
-    which is a SEPARATE field from any bullet inside its "items" elements
-    (extract_competitors_from_element handles those). Real example pulled
-    from a live response: the lead paragraph read "...include [OpenScreen]
-    (url), [Cap](url), [Recordly](url)..." — Cap had a link right there,
-    even though Cap's own bullet further down ("**Cap:** Open-source
-    screen recorder...") had no link or citation at all. That's not a bug
-    in the bullet extraction — Google genuinely gave that one sentence no
-    source — it's a second, separate place citations can live that we
-    weren't looking at.
-
-    Skips footnote markers like "[1]" (link text is just digits) — those
-    point at the same reference list, not a competitor name. Google's own
-    "Highlight start"/"Highlight end" markup has no url attached, so the
-    link regex already excludes it.
-
-    Returns {name: {...}} keyed by the link's visible text (first
-    occurrence wins), same exact-url-match discipline as the bullet
-    extractor: only trust a reference that cites THIS exact url, never
-    borrow an unrelated one from elsewhere in the paragraph.
-    """
-    found: dict[str, dict] = {}
-    for m in re.finditer(r"(!?)\[([^\]]+)\]\((https?://[^)]+)\)", markdown or ""):
-        is_image, name, url = m.group(1), m.group(2).strip(), m.group(3)
-        if is_image or not name or name.isdigit() or name in found:
-            continue
-        matched_ref = refs_by_url.get(url) or {}
-        host_match = re.match(r"https?://(?:www\.)?([^/]+)", url)
-        found[name] = {
-            "source_url": url,
-            "inline_domain": host_match.group(1) if host_match else None,
-            "source_name": matched_ref.get("source"),
-            "source_title": matched_ref.get("title"),
-        }
-    return found
-
-
 def _is_own_brand(name: str, brand_name: str) -> bool:
     """Exact match, or the brand name as a substring — catches Google
     bolding its own tool with extra words tacked on, e.g. brand
@@ -634,65 +404,194 @@ def _is_own_brand(name: str, brand_name: str) -> bool:
     return len(brand_norm) >= 4 and brand_norm in name_norm
 
 
-def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
-    """Every named tool across all bullets in the AI Overview, skipping our own brand."""
-    competitors = []
-    for element in ai_overview_item.get("items") or []:
-        for c in extract_competitors_from_element(element):
-            if _is_own_brand(c["name"], brand_name):
-                continue
-            competitors.append(c)
+_VALID_SOURCE_TYPES = {"vendor_blog", "third_party_roundup", "youtube_video", "discussion_thread", "unknown"}
 
-    # The ai_overview item itself carries its OWN lead-paragraph markdown
-    # and its OWN references[] — a separate field from any element's.
-    # Backfill the non-negotiable url/type fields ONLY when a bullet-level
-    # name is missing them (never override a bullet's own citation — that
-    # one is about that exact tool specifically, more specific than a
-    # summary-line mention), and add any name that only ever shows up in
-    # the summary line, never expanded into its own bullet.
-    top_refs_by_url = {
-        ref.get("url"): ref for ref in (ai_overview_item.get("references") or [])
-    }
-    # The top-level markdown field is the ENTIRE answer concatenated — lead
-    # paragraph, every bullet (duplicated from "items"), and trailing junk
-    # (related-video cards with images/view-counts, closing follow-up
-    # questions). Scanning all of it finds links that aren't competitor
-    # names at all (a citation mentioned mid-bullet, e.g. "[Reddit r/macapps]
-    # (url) thread", a video thumbnail's "![...](url)"). The lead paragraph
-    # is reliably just the FIRST "\n\n"-separated chunk — real sections
-    # start with a "\n\n### " heading, video/closing junk comes after a
-    # later blank line — so only that chunk is safe to scan blind.
-    lead_paragraph = (ai_overview_item.get("markdown") or "").split("\n\n", 1)[0]
-    top_level_links = _extract_prose_links(lead_paragraph, top_refs_by_url)
-    by_name = {c["name"].lower(): c for c in competitors}
-    for name, link_info in top_level_links.items():
-        if _is_own_brand(name, brand_name):
+_anthropic_client: anthropic.Anthropic | None = None
+
+
+def _get_anthropic_client() -> anthropic.Anthropic:
+    """Lazy singleton — reads ANTHROPIC_API_KEY from the environment itself
+    (via load_env()'s os.environ.setdefault), never pass a key in code."""
+    global _anthropic_client
+    if _anthropic_client is None:
+        _anthropic_client = anthropic.Anthropic()
+    return _anthropic_client
+
+
+REPORT_COMPETITORS_TOOL = {
+    "name": "report_competitors",
+    "description": (
+        "Report every competing tool/product named in this Google AI Overview "
+        "answer, other than the brand itself, with its citation."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "competitors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "The competing tool/product's name, exactly as named in the text.",
+                        },
+                        "source_url": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "The exact url string, copied verbatim from the "
+                                "candidate citation list, that this name is cited "
+                                "to — or null if this name has no citation "
+                                "anywhere in the text. Never invent or modify a url."
+                            ),
+                        },
+                        "source_type": {
+                            "type": "string",
+                            "enum": sorted(_VALID_SOURCE_TYPES),
+                            "description": (
+                                "vendor_blog = the tool's own site/blog; "
+                                "third_party_roundup = a comparison/listicle site "
+                                "covering multiple tools; youtube_video = a "
+                                "YouTube video; discussion_thread = a forum/"
+                                "Reddit/community thread; unknown = can't tell "
+                                "or no citation."
+                            ),
+                        },
+                    },
+                    "required": ["name", "source_url", "source_type"],
+                },
+            },
+        },
+        "required": ["competitors"],
+    },
+}
+
+
+def _collect_citations_for_llm(ai_overview_item: dict) -> list[dict]:
+    """Every citation anywhere in this ai_overview item — its own top-level
+    references[], every element's references[], every element's links[] —
+    deduped by url. This is the CLOSED candidate list the LLM is allowed to
+    pick a source_url from; anything not in here gets rejected downstream,
+    never trusted just because the model said so.
+    """
+    seen: dict[str, dict] = {}
+
+    def _add(url, source, title):
+        if not url or url in seen:
+            return
+        seen[url] = {"url": url, "source": source, "title": title}
+
+    for ref in ai_overview_item.get("references") or []:
+        _add(ref.get("url"), ref.get("source"), ref.get("title"))
+
+    for element in ai_overview_item.get("items") or []:
+        for ref in element.get("references") or []:
+            _add(ref.get("url"), ref.get("source"), ref.get("title"))
+        for link in element.get("links") or []:
+            # links[] entries carry no "source" field of their own — fall
+            # back to title so classification still has something to go on.
+            _add(link.get("url"), link.get("title"), link.get("title"))
+
+    return list(seen.values())
+
+
+def _llm_extract_competitors(
+    prose_text: str, candidates: list[dict], brand_name: str, keyword: str
+) -> list[dict]:
+    """Stages 2.10/2.11 — read the AI Overview's full answer text and point
+    at a citation for each named competitor, via a forced tool call so the
+    model can only answer in this exact shape. Returns the raw list from
+    the tool call, unvalidated; extract_competitors() below checks every
+    source_url against the real candidate list and every source_type
+    against the fixed enum before trusting either.
+    """
+    client = _get_anthropic_client()
+    candidate_lines = "\n".join(
+        f"- url: {c['url']} | source: {c.get('source') or '(none)'} | title: {c.get('title') or '(none)'}"
+        for c in candidates
+    ) or "(no citations found)"
+
+    prompt = f"""Here is the full text of a Google AI Overview answer for the search query "{keyword}". Our brand is "{brand_name}" — do not report it as a competitor.
+
+ANSWER TEXT:
+{prose_text}
+
+CANDIDATE CITATIONS (the only urls you may use for source_url):
+{candidate_lines}
+
+List every OTHER tool/product named as an option or alternative in the answer text, with the citation (if any) that names it. If a name has no citation anywhere in the text, use source_url: null and source_type: "unknown"."""
+
+    response = client.messages.create(
+        model=ANTHROPIC_MODEL,
+        max_tokens=2048,
+        tools=[REPORT_COMPETITORS_TOOL],
+        tool_choice={"type": "tool", "name": "report_competitors"},
+        messages=[{"role": "user", "content": prompt}],
+    )
+
+    for block in response.content:
+        if getattr(block, "type", None) == "tool_use" and block.name == "report_competitors":
+            return block.input.get("competitors") or []
+    return []
+
+
+def extract_competitors(ai_overview_item: dict, brand_name: str, keyword: str) -> list[dict]:
+    """Every named tool across the whole AI Overview, skipping our own brand.
+
+    Stages 2.10/2.11 (which name goes with which citation, and what kind of
+    source that citation is) run through an LLM call now — see
+    _llm_extract_competitors() — because Google's AI-generated prose kept
+    producing new bullet/bolding shapes regex never fully covered. It's a
+    reading task: read the paragraph, point at a citation from a closed
+    list. Everything after the LLM call is still plain deterministic code,
+    unchanged: resolving the real url behind Google's redirect, filtering
+    our own brand, and the known-competitor-list match in
+    find_known_competitors().
+    """
+    prose_text = ai_overview_item.get("markdown") or ""
+    candidates = _collect_citations_for_llm(ai_overview_item)
+    candidate_urls = {c["url"] for c in candidates}
+    candidates_by_url = {c["url"]: c for c in candidates}
+
+    try:
+        raw_competitors = _llm_extract_competitors(prose_text, candidates, brand_name, keyword)
+    except Exception as e:
+        print(f"    [extract_competitors] Anthropic call failed, returning no competitors: {e}")
+        raw_competitors = []
+
+    competitors: list[dict] = []
+    seen_names: set[str] = set()
+    for raw in raw_competitors:
+        name = (raw.get("name") or "").strip()
+        if not name or _is_own_brand(name, brand_name):
             continue
-        existing = by_name.get(name.lower())
-        if existing:
-            if not existing.get("source_url"):
-                existing["source_url"] = link_info["source_url"]
-                existing["inline_domain"] = link_info["inline_domain"]
-                existing["source_name"] = existing["source_name"] or link_info["source_name"]
-                existing["source_title"] = existing["source_title"] or link_info["source_title"]
-                existing["has_citation"] = True
-        else:
-            new_c = {
-                "name": name,
-                "source_name": link_info["source_name"],
-                "source_title": link_info["source_title"],
-                "source_url": link_info["source_url"],
-                "inline_domain": link_info["inline_domain"],
-                "all_cited_sources": [link_info["source_name"]] if link_info["source_name"] else [],
-                "has_citation": True,
-            }
-            competitors.append(new_c)
-            by_name[name.lower()] = new_c
+        if name.lower() in seen_names:
+            continue  # the model occasionally repeats a name across two mentions — first wins
+        seen_names.add(name.lower())
+
+        source_url = raw.get("source_url")
+        if source_url not in candidate_urls:
+            source_url = None  # never trust a url the model didn't copy verbatim from the list
+
+        source_type = raw.get("source_type")
+        if source_type not in _VALID_SOURCE_TYPES:
+            source_type = "unknown"
+
+        matched = candidates_by_url.get(source_url) if source_url else None
+        competitors.append({
+            "name": name,
+            "source_name": matched.get("source") if matched else None,
+            "source_title": matched.get("title") if matched else None,
+            "source_url": source_url,
+            "inline_domain": None,
+            "all_cited_sources": [matched["source"]] if matched and matched.get("source") else [],
+            "has_citation": source_url is not None,
+            "source_type": source_type,
+            "source_type_label": SOURCE_TYPE_LABELS[source_type],
+        })
 
     # Resolve each distinct citation url once — unwraps Google's redirect
-    # to the real page where possible, so links are actually clickable and
-    # (as a side effect) domain-based vendor_blog matching gets a real
-    # domain to compare against instead of always seeing "google.com".
+    # to the real page where possible, so links are actually clickable.
     url_cache: dict[str, str | None] = {}
     for c in competitors:
         raw_url = c["source_url"]
@@ -706,13 +605,6 @@ def extract_competitors(ai_overview_item: dict, brand_name: str) -> list[dict]:
             host_match = re.match(r"https?://(?:www\.)?([^/]+)", resolved)
             if host_match:
                 c["inline_domain"] = host_match.group(1)
-
-    for c in competitors:
-        source_type = classify_source_type(
-            c["source_name"], c["source_title"], c["name"], c.get("inline_domain")
-        )
-        c["source_type"] = source_type  # stable key — use this for filtering/grouping later
-        c["source_type_label"] = SOURCE_TYPE_LABELS[source_type]  # human-readable, for display
 
     return competitors
 
@@ -740,7 +632,7 @@ def check_keyword(prompt: dict) -> dict:
     asynchronous = (
         ai_overview_item.get("asynchronous_ai_overview") if ai_overview_item else None
     )
-    competitors = extract_competitors(ai_overview_item, BRAND_NAME) if ai_overview_item else []
+    competitors = extract_competitors(ai_overview_item, BRAND_NAME, keyword) if ai_overview_item else []
     known_competitors_named = (
         find_known_competitors(ai_overview_item, KNOWN_COMPETITORS, competitors)
         if ai_overview_item else []
