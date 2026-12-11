@@ -69,6 +69,13 @@ Needs: data/corpus_index.json (embed_corpus.py), ANTHROPIC_API_KEY in
 file to pull a real row from (falls back to a stand-in row, flagged
 clearly, if none is found).
 
+Every run (single-row or --all) now also SAVES its result to
+data/reasoning/<keyword-slug>/<competitor-slug>__<source_type>.json -
+this is stage 3.5's phase-3 input: it needs every citation's reasoning
+for a keyword, not just whichever one you happened to test last.
+Saving is idempotent, same rule as fetch_page.py's cache: a second run
+of the same row overwrites its own file, never duplicates it.
+
 Usage:
   python3 draft_reasoning.py --list
       Lists every (competitor, keyword, source_type) found in your real
@@ -85,6 +92,15 @@ Usage:
       Runs a specific real row instead - e.g. one that was cited via a
       Reddit thread, YouTube video or review platform, where source-of-
       truth-v1 actually has material to ground an answer in.
+
+  python3 draft_reasoning.py --all
+      Runs every real (competitor, keyword) row found in data/checks/ -
+      skipping any whose data/reasoning/ file already exists, same
+      skip-if-cached rule as fetch_page.py - and prints one short line
+      per row instead of the full prompt dump. This is what actually
+      builds up enough phase-3 data for stage 3.5 (action items) to read
+      across a whole keyword, instead of one hand-picked row at a time.
+      Add --refresh to re-run rows that already have a saved file too.
 """
 
 import json
@@ -100,6 +116,7 @@ import check_citations  # reuse load_env() and its .env-loading convention
 BASE_DIR = Path(__file__).parent
 INDEX_FILE = BASE_DIR / "data" / "corpus_index.json"
 CHECKS_DIR = BASE_DIR / "data" / "checks"
+REASONING_DIR = BASE_DIR / "data" / "reasoning"
 ENV_FILE = BASE_DIR / ".env"
 
 TOP_K = 8  # was 5 - a real run showed the right chunk (1.4) missed top-5 by one slot (0.203 vs 0.213 cutoff)
@@ -220,13 +237,12 @@ def find_citation_row(keyword: str, competitor_name: str):
     return None
 
 
-def list_all_rows():
-    """Print every (competitor, keyword, source_type) this script could
-    pick up from data/checks/*.json, so you can choose a row to test
-    instead of always re-testing the hardcoded default. Run:
-      python3 draft_reasoning.py --list"""
+def iter_all_rows():
+    """Yield one row dict (same shape find_citation_row returns) for
+    every (competitor, keyword) this script can pick up from
+    data/checks/*.json. Shared by --list (prints them) and --all (runs
+    them) so there's one place that knows how to read a check file."""
     if not CHECKS_DIR.exists():
-        print(f"No {CHECKS_DIR} folder found - nothing to list (it's gitignored, only exists on your Mac).")
         return
     for path in sorted(CHECKS_DIR.glob("*.json")):
         try:
@@ -239,7 +255,66 @@ def list_all_rows():
             name = c.get("name")
             if not name:
                 continue
-            print(f"  {path.name:30s}  keyword={keyword!r:45s}  competitor={name!r:25s}  source_type={c.get('source_type')!r}")
+            yield {
+                "competitor": name,
+                "source_url": c.get("source_url"),
+                "source_type": c.get("source_type"),
+                "keyword": keyword,
+                "recurring": c.get("recurring"),
+                "_found_in_file": path.name,
+            }
+
+
+def list_all_rows():
+    """Print every (competitor, keyword, source_type) this script could
+    pick up from data/checks/*.json, so you can choose a row to test
+    instead of always re-testing the hardcoded default. Run:
+      python3 draft_reasoning.py --list"""
+    if not CHECKS_DIR.exists():
+        print(f"No {CHECKS_DIR} folder found - nothing to list (it's gitignored, only exists on your Mac).")
+        return
+    for row in iter_all_rows():
+        print(
+            f"  {row['_found_in_file']:30s}  keyword={row['keyword']!r:45s}  "
+            f"competitor={row['competitor']!r:25s}  source_type={row['source_type']!r}"
+        )
+
+
+def _slug(text: str) -> str:
+    """Filesystem-safe slug for a cache filename - lowercase, spaces and
+    anything non alnum/dash/underscore collapsed to a single '-'."""
+    text = (text or "unknown").strip().lower()
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    return text.strip("-") or "unknown"
+
+
+def reasoning_cache_path(row: dict) -> Path:
+    keyword_dir = REASONING_DIR / _slug(row["keyword"])
+    filename = f"{_slug(row['competitor'])}__{_slug(row.get('source_type'))}.json"
+    return keyword_dir / filename
+
+
+def save_reasoning(row: dict, bucket: str, page: dict | None, result: dict, verdict: str) -> Path:
+    """Persist one row's full phase-3 output - this is what stage 3.5
+    (action items) reads later, across every citation for a keyword, not
+    just whichever single row you happened to test. Idempotent: re-running
+    the same row overwrites its own file, same rule as fetch_page.py's
+    cache."""
+    path = reasoning_cache_path(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "competitor": row["competitor"],
+        "keyword": row["keyword"],
+        "source_type": row.get("source_type"),
+        "source_url": row.get("source_url"),
+        "bucket": bucket,
+        "page_fetch_ok": bool(page and page.get("ok")),
+        "page_fetch_error": None if (page and page.get("ok")) else (page or {}).get("error"),
+        "verdict": verdict,
+        "result": result,
+    }
+    path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
 
 
 def row_to_query_sentence(row: dict) -> str:
@@ -402,6 +477,11 @@ def main():
     # page was already cached as a failed fetch before the fix.
     rest = [a for a in sys.argv[1:] if a != "--refresh"]
     refresh_page = "--refresh" in sys.argv[1:]
+
+    if rest and rest[0] == "--all":
+        run_all(chunks, refresh_page=refresh_page)
+        return
+
     if len(rest) >= 2:
         target_competitor, target_keyword = rest[0], rest[1]
     else:
@@ -498,6 +578,79 @@ def main():
             f"snapshot of the same competitor+keyword - worth checking before trusting "
             f"this as-is, not auto-failed."
         )
+
+    saved_path = save_reasoning(row, bucket, page, result, verdict)
+    print(f"\nSaved: {saved_path.relative_to(BASE_DIR)}")
+
+
+def run_all(chunks: list, refresh_page: bool = False, refresh_reasoning: bool = False) -> None:
+    """Batch mode: run every real (competitor, keyword) row found in
+    data/checks/ through the same pipeline as the single-row path above,
+    skipping any row whose data/reasoning/ file already exists (unless
+    refresh_reasoning), same skip-if-cached idea as fetch_page.py. Prints
+    one compact line per row instead of the single-row path's full prompt
+    dump - this is meant to be run across dozens of rows, not read dump
+    by dump.
+
+    Kept as its own function rather than folded into the single-row path
+    in main(): that path is already real-tested against your live Mac
+    setup, and reshaping it risked breaking something that already works
+    for an untestable (in this sandbox) change. This duplicates a little
+    plumbing instead."""
+    from sentence_transformers import SentenceTransformer
+
+    rows = list(iter_all_rows())
+    if not rows:
+        print(f"No rows found in {CHECKS_DIR} - nothing to run.")
+        return
+
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+    ran, skipped, failed = 0, 0, 0
+
+    for row in rows:
+        cache_path = reasoning_cache_path(row)
+        if cache_path.exists() and not refresh_reasoning:
+            skipped += 1
+            print(f"  skip (already saved)   {row['keyword']!r:45s} {row['competitor']!r}")
+            continue
+
+        try:
+            query_vector = model.encode([row_to_query_sentence(row)])[0].tolist()
+            ranked = rank_all_chunks(chunks, query_vector)
+            top_chunks = ranked[:TOP_K]
+            bucket, _, _ = classify(top_chunks, source_type=row.get("source_type"))
+
+            page = None
+            if row.get("source_url"):
+                page = fetch_page_cached(row["source_url"], refresh=refresh_page)
+
+            prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk=None)
+
+            client = check_citations._get_anthropic_client()
+            response = client.messages.create(
+                model=DRAFT_MODEL,
+                max_tokens=1024,
+                tools=[REASONING_TOOL],
+                tool_choice={"type": "tool", "name": "draft_reasoning"},
+                messages=[{"role": "user", "content": prompt_text}],
+            )
+            tool_block = next(b for b in response.content if b.type == "tool_use")
+            result = tool_block.input
+
+            allowed_ids = {c["chunk_id"] for _, c in top_chunks}
+            chunks_by_id = {c["chunk_id"]: c["text"] for _, c in top_chunks}
+            verdict = verify(result, allowed_ids, chunks_by_id)
+
+            save_reasoning(row, bucket, page, result, verdict)
+            ran += 1
+            fetch_note = "no url" if not row.get("source_url") else ("fetched" if (page and page.get("ok")) else "fetch FAILED")
+            print(f"  {verdict:60s} [{bucket:<10}] ({fetch_note:11s}) {row['keyword']!r:45s} {row['competitor']!r}")
+        except Exception as e:
+            failed += 1
+            print(f"  ERROR: {type(e).__name__}: {e}   {row['keyword']!r:45s} {row['competitor']!r}")
+
+    print(f"\n{len(rows)} rows: {ran} run, {skipped} already saved, {failed} errored.")
+    print(f"Saved under {REASONING_DIR.relative_to(BASE_DIR)}/")
 
 
 if __name__ == "__main__":

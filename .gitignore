@@ -1,4 +1,5 @@
 .env
 data/checks/
+data/reasoning/
 __pycache__/
 *.pyc
