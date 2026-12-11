@@ -22,6 +22,20 @@ Needs data/corpus_index.json (run embed_corpus.py first, on your Mac).
 
 Usage:
   python3 classify_citation.py
+
+Bug found 2026-12-11: summing similarity across every retrieved chunk in
+a bucket (not taking the best one) means a bucket with several medium
+matches can outscore a bucket with one highly specific match. Real case:
+a Reddit discussion_thread citation retrieved one spot-on "discussion"
+chunk (2.1, score 0.329) plus three weaker "article" chunks (summing to
+1.047) - "article" won despite the citation being, literally, a Reddit
+thread. Fix: when the citation's own real source_type is one bucket 2 is
+*defined* to cover (discussion_thread, youtube_video - see this file's
+own docstring above), skip the vote and classify straight from that
+fact. Every other source_type (vendor_blog, third_party_roundup,
+unknown, or none given) still falls back to the similarity vote, since
+those genuinely can land in more than one bucket depending on how the
+page itself is built.
 """
 
 import json
@@ -42,6 +56,16 @@ TEST_ROW = {
 TOP_K = 5
 BUCKET_NAMES = {"1": "article", "2": "discussion", "3": "backlink"}
 HEADING_NUMBER_RE = re.compile(r"^(\d+)\.")
+
+# These source_types ARE bucket 2's own definition ("discussion -
+# community/Reddit/YouTube") - no need to guess from similarity when we
+# already know the real platform. Every other source_type (vendor_blog,
+# third_party_roundup, unknown) stays on the similarity vote below,
+# since those can genuinely land in more than one bucket.
+DIRECT_BUCKET_BY_SOURCE_TYPE = {
+    "discussion_thread": "discussion",
+    "youtube_video": "discussion",
+}
 
 
 def row_to_query_sentence(row: dict) -> str:
@@ -68,10 +92,22 @@ def bucket_for_chunk(chunk: dict):
     return BUCKET_NAMES.get(m.group(1))
 
 
-def classify(scored_chunks: list):
+def classify(scored_chunks: list, source_type: str | None = None):
     """scored_chunks: list of (score, chunk) tuples, already ranked,
-    restricted to the top-K retrieved. Returns (winning_bucket,
-    bucket_totals dict, evidence dict of bucket -> contributing chunks)."""
+    restricted to the top-K retrieved. source_type: this citation's own
+    real source_type if known - when it's one of the platforms bucket 2
+    is defined to cover (see DIRECT_BUCKET_BY_SOURCE_TYPE above),
+    classify directly from that fact instead of the similarity vote.
+    Returns (winning_bucket, bucket_totals dict, evidence dict of
+    bucket -> contributing chunks)."""
+    direct = DIRECT_BUCKET_BY_SOURCE_TYPE.get(source_type)
+    if direct is not None:
+        totals = {"article": 0.0, "discussion": 0.0, "backlink": 0.0}
+        totals[direct] = 1.0
+        evidence = {"article": [], "discussion": [], "backlink": []}
+        evidence[direct] = [(1.0, f"source_type is {source_type!r} - bucket 2's own definition covers this directly")]
+        return direct, totals, evidence
+
     totals = {"article": 0.0, "discussion": 0.0, "backlink": 0.0}
     evidence = {"article": [], "discussion": [], "backlink": []}
 
@@ -113,7 +149,7 @@ def main():
         bucket = bucket_for_chunk(chunk) or "(no bucket)"
         print(f"  {score:.3f}  [{bucket:<10}] {chunk['heading']}")
 
-    winner, totals, evidence = classify(top)
+    winner, totals, evidence = classify(top, source_type=TEST_ROW.get("source_type"))
 
     print(f"\nBucket totals (sum of scores within top {TOP_K}):")
     for bucket, total in sorted(totals.items(), key=lambda kv: kv[1], reverse=True):

@@ -39,6 +39,7 @@ Usage:
 
 import hashlib
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +64,58 @@ USER_AGENT = (
 )
 TIMEOUT = 15
 MIN_WORDS = 40  # below this, treat it as "nothing readable here", not a false "ok"
+
+# Reddit's own page is client-rendered - fetching the plain HTML with
+# requests gets a near-empty shell (this is what produced "1 word" on
+# the Tella/loom citation). Reddit serves the full post+top-level
+# comments as JSON at the same URL plus ".json", no login needed, for
+# any public thread. Fixed 2026-12-11 after that run showed the gap.
+REDDIT_URL_RE = re.compile(r"^https?://(www\.|old\.)?reddit\.com/", re.IGNORECASE)
+MAX_REDDIT_COMMENTS = 15
+
+
+def _is_reddit_url(url: str) -> bool:
+    return bool(REDDIT_URL_RE.match(url))
+
+
+def _reddit_json_url(url: str) -> str:
+    return url.split("?")[0].rstrip("/") + ".json"
+
+
+def _extract_reddit_text(data, url: str) -> tuple[str | None, str | None]:
+    """data: reddit's own .json response for a thread - a list of two
+    listings, [post, comments]. Builds (title, text) from the post's
+    title/selftext plus its highest-scored real comments (Automoderator
+    and removed/deleted bodies skipped), so the reasoning step gets real
+    first-hand content instead of an empty client-rendered shell."""
+    try:
+        post = data[0]["data"]["children"][0]["data"]
+    except (IndexError, KeyError, TypeError):
+        return None, None
+
+    title = post.get("title")
+    parts = []
+    if post.get("selftext"):
+        parts.append(post["selftext"])
+
+    try:
+        comments = data[1]["data"]["children"]
+    except (IndexError, KeyError, TypeError):
+        comments = []
+
+    bodies = []
+    for c in comments:
+        cdata = c.get("data", {}) if isinstance(c, dict) else {}
+        body = cdata.get("body")
+        if not body or body in ("[removed]", "[deleted]") or cdata.get("author") == "AutoModerator":
+            continue
+        bodies.append((cdata.get("score") or 0, body))
+    bodies.sort(key=lambda pair: pair[0], reverse=True)
+    for _, body in bodies[:MAX_REDDIT_COMMENTS]:
+        parts.append(body)
+
+    text = "\n\n".join(parts).strip()
+    return title, (text or None)
 
 
 def _cache_key(url: str) -> str:
@@ -131,16 +184,25 @@ def fetch_page(url: str, timeout: int = TIMEOUT) -> dict:
         "word_count": 0,
         "error": None,
     }
+    is_reddit = _is_reddit_url(url)
+    fetch_url = _reddit_json_url(url) if is_reddit else url
     try:
         resp = requests.get(
-            url, timeout=timeout, headers={"User-Agent": USER_AGENT}, allow_redirects=True
+            fetch_url, timeout=timeout, headers={"User-Agent": USER_AGENT}, allow_redirects=True
         )
         result["status_code"] = resp.status_code
         result["resolved_url"] = resp.url
         if resp.status_code >= 400:
             result["error"] = f"http {resp.status_code}"
             return result
-        title, text = _extract_text(resp.text, resp.url)
+        if is_reddit:
+            try:
+                title, text = _extract_reddit_text(resp.json(), url)
+            except ValueError as e:
+                result["error"] = f"reddit json parse failed: {e}"
+                return result
+        else:
+            title, text = _extract_text(resp.text, resp.url)
         word_count = len(text.split()) if text else 0
         if not text or word_count < MIN_WORDS:
             result["error"] = f"no readable content extracted ({word_count} words)"

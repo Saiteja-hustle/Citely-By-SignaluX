@@ -393,12 +393,17 @@ def main():
     chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE]
     print(f"Using {len(chunks)} source-of-truth-v1 chunks (rubric-v1 excluded for now - see draft_reasoning.py's v3 note).\n")
 
-    # Usage: python3 draft_reasoning.py ["<competitor>" "<keyword>"]
-    # No args -> the original hardcoded example (OBS Studio / best screen
-    # recorder for mac). Run --list first to see what's actually in your
-    # check files and pick a different one to test.
-    if len(sys.argv) >= 3:
-        target_competitor, target_keyword = sys.argv[1], sys.argv[2]
+    # Usage: python3 draft_reasoning.py [--refresh] ["<competitor>" "<keyword>"]
+    # No competitor/keyword -> the original hardcoded example (OBS Studio /
+    # best screen recorder for mac). Run --list first to see what's
+    # actually in your check files and pick a different one to test.
+    # --refresh re-fetches the page instead of using data/pages/'s cache -
+    # needed once, after the fetch_page.py Reddit fix, for any row whose
+    # page was already cached as a failed fetch before the fix.
+    rest = [a for a in sys.argv[1:] if a != "--refresh"]
+    refresh_page = "--refresh" in sys.argv[1:]
+    if len(rest) >= 2:
+        target_competitor, target_keyword = rest[0], rest[1]
     else:
         target_competitor, target_keyword = FALLBACK_ROW["competitor"], FALLBACK_ROW["keyword"]
 
@@ -425,13 +430,13 @@ def main():
     print()
 
     top_chunks = ranked[:TOP_K]
-    bucket, totals, _ = classify(top_chunks)
+    bucket, totals, _ = classify(top_chunks, source_type=row.get("source_type"))
     style_chunk = None  # rubric-v1 excluded for now - see v3 note; find_style_chunk() kept for when it's back
 
     page = None
     if row.get("source_url"):
-        print(f"Fetching page: {row['source_url']}")
-        page = fetch_page_cached(row["source_url"])
+        print(f"Fetching page: {row['source_url']}{' (--refresh, ignoring cache)' if refresh_page else ''}")
+        page = fetch_page_cached(row["source_url"], refresh=refresh_page)
         if page.get("ok"):
             print(f"  fetched ok, {page['word_count']} words{' (from cache)' if page.get('_from_cache') else ''}")
         else:
