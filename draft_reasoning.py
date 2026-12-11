@@ -17,18 +17,43 @@ What goes into one call, for one real citation row:
      written, not just this one's topic.
   5. The classified bucket - article/discussion/backlink (3.3's work).
 
-Claude is then forced (via a tool call, not free text) to answer with:
+v2 change (2026-12-11): the first version asked Claude for one free-text
+"reasoning" paragraph and only verified that it referenced a real
+chunk_id. That's too weak - a model can reference a real chunk and still
+make a claim that chunk doesn't actually say, and the verifier would
+never catch it, because "cited a real chunk_id" and "the claim is true
+of that chunk" are different things.
+
+So the output is now split into two fields, and the verifier checks a
+different, stronger thing:
+  - cited_fact: a literal quote, copied verbatim from one specific
+    chunk. Checked in code: this string must actually appear (after
+    whitespace/punctuation normalization) inside that chunk's real text.
+    If it doesn't, the call FAILS - this is what catches a claim that
+    sounds sourced but isn't.
+  - my_read: the interpretation built on top of the quote. Allowed to
+    go beyond the quote, but not checked against it, since judging an
+    interpretation isn't something code can verify - that's still
+    yours to read and judge, which is the point of the "I don't know"
+    fallback below and the exit-gate rule (3.7) that you score this,
+    not the agent.
+
+One more thing this version adds, as a NOTE rather than a FAIL: if the
+reasoning names a specific platform (reddit, youtube, a forum, etc.)
+that this row's own source_type/source_url don't mention, that's
+flagged for you to look at - it can be a genuine mismatch, or it can be
+the rubric describing an earlier/different AI Overview snapshot of the
+same competitor+keyword. Code can't tell which; you can.
+
+Claude is forced (via a tool call, not free text) to answer with:
   - grounded: true/false - did the retrieved material actually explain
     this citation, or not?
-  - reasoning: one paragraph. If grounded is false, this MUST be
+  - cited_fact / cited_chunk_id: the literal quote and which chunk it's
+    from. Empty if grounded is false.
+  - my_read: the interpretation. If grounded is false, this MUST be
     "I don't know" - never a free-floating claim.
-  - used_chunk_ids: which specific chunk(s) the reasoning draws from.
-
-The verifier is enforced IN CODE after the call, not just asked for in
-the prompt: if grounded is true, used_chunk_ids must be non-empty and
-every id in it must be one of the chunks actually given to Claude (no
-inventing a source that was never shown to it). If grounded is false,
-the reasoning text must actually say "I don't know".
+  - used_chunk_ids: every chunk the reasoning (quote + read together)
+    actually draws from - may be more than just cited_chunk_id.
 
 Needs: data/corpus_index.json (embed_corpus.py), ANTHROPIC_API_KEY in
 .env (same as check_citations.py), and ideally a real data/checks/*.json
@@ -41,6 +66,7 @@ Usage:
 
 import json
 import os
+import re
 from pathlib import Path
 
 from classify_citation import bucket_for_chunk, classify, cosine_similarity
@@ -57,6 +83,14 @@ STYLE_CHUNK_ID_SUBSTRING = "how-the-reasoning-itself-should"  # rubric-v1's sect
 FETCHED_PAGE_WORD_LIMIT = 600
 DRAFT_MODEL = os.environ.get("REASONING_MODEL", "claude-sonnet-5")
 
+# Platform names worth flagging if they show up in the reasoning but not
+# in the row's own source_type/source_url. Not an exhaustive list - just
+# the ones that show up in the corpus.
+PLATFORM_TERMS = [
+    "reddit", "youtube", "quora", "microsoft community",
+    "stack exchange", "stackexchange", "forum", "discord", "tiktok",
+]
+
 # Same running example as 3.2/3.3 - looked up for real in data/checks/*.json
 # below; this is only the fallback if no real check file is found.
 FALLBACK_ROW = {
@@ -71,7 +105,11 @@ REASONING_TOOL = {
     "description": (
         "Write the reasoning for why this citation happened, grounded only in "
         "the retrieved material you were given below. Never invent a reason "
-        "that isn't traceable to it."
+        "that isn't traceable to it. If the reference material describes a "
+        "different historical example of this same competitor+keyword than "
+        "the source_type/source_url given above (e.g. the rubric's example "
+        "predates this check), say so in my_read rather than silently "
+        "merging the two."
     ),
     "input_schema": {
         "type": "object",
@@ -81,28 +119,48 @@ REASONING_TOOL = {
                 "description": (
                     "true only if the retrieved material actually explains this "
                     "citation. false if nothing given to you genuinely accounts "
-                    "for it - in that case 'reasoning' must be exactly \"I don't know\"."
+                    "for it - in that case cited_fact/cited_chunk_id must be "
+                    "empty strings and my_read must be exactly \"I don't know\"."
                 ),
             },
-            "reasoning": {
+            "cited_fact": {
                 "type": "string",
                 "description": (
-                    "One paragraph. Lead with the insight/claim, then the sourced "
-                    "evidence backing it (per rubric-v1 section 4's style rules). "
-                    "If grounded is false, this field must be exactly: I don't know"
+                    "A short quote (a sentence or two), copied EXACTLY as written "
+                    "from ONE of the retrieved chunks below - not paraphrased, not "
+                    "reworded. This is the one piece of evidence your reasoning "
+                    "rests on. Empty string if grounded is false."
+                ),
+            },
+            "cited_chunk_id": {
+                "type": "string",
+                "description": (
+                    "The chunk_id that cited_fact was copied from. Empty string "
+                    "if grounded is false."
+                ),
+            },
+            "my_read": {
+                "type": "string",
+                "description": (
+                    "Your interpretation connecting cited_fact to this specific "
+                    "citation - this is where you're allowed to go beyond the "
+                    "quote. Lead with the insight, per rubric-v1 section 4's "
+                    "style rules. If grounded is false, this must be exactly: "
+                    "I don't know"
                 ),
             },
             "used_chunk_ids": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Which of the chunk_ids you were given this reasoning actually "
-                    "draws from. Must be non-empty if grounded is true. Empty if "
-                    "grounded is false."
+                    "Every chunk_id your cited_fact and my_read together actually "
+                    "draw from (usually includes cited_chunk_id plus any others "
+                    "my_read leans on). Must be non-empty if grounded is true. "
+                    "Empty if grounded is false."
                 ),
             },
         },
-        "required": ["grounded", "reasoning", "used_chunk_ids"],
+        "required": ["grounded", "cited_fact", "cited_chunk_id", "my_read", "used_chunk_ids"],
     },
 }
 
@@ -160,6 +218,13 @@ def build_prompt(row: dict, bucket: str, page: dict | None, top_chunks: list, st
     lines.append(f"- Source type: {row.get('source_type') or 'unknown'}")
     lines.append(f"- Source URL: {row.get('source_url') or '(none)'}")
     lines.append(f"- Classified pattern (rule-based, stage 3.3): {bucket}")
+    lines.append(
+        "- Note: the source type and URL above are this citation's own real "
+        "facts. If the reference material below describes a different "
+        "source path for the same competitor+keyword (a different platform "
+        "than the source type/URL above), that's likely a different, "
+        "earlier snapshot - say so in my_read, don't merge it in silently."
+    )
     lines.append("")
 
     lines.append("## The actual cited page")
@@ -190,24 +255,69 @@ def build_prompt(row: dict, bucket: str, page: dict | None, top_chunks: list, st
     return "\n".join(lines)
 
 
-def verify(result: dict, allowed_ids: set) -> str:
+def normalize(text: str) -> str:
+    """Forgiving normalization for substring-matching a quote against a
+    chunk's real text: collapses whitespace, lowercases, and flattens a
+    few punctuation variants a model commonly swaps when "copying" text
+    (curly quotes, em/en dashes) so those don't cause a false FAIL."""
+    text = text.replace("“", '"').replace("”", '"')
+    text = text.replace("‘", "'").replace("’", "'")
+    text = text.replace("–", "-").replace("—", "-")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip().lower()
+
+
+def flag_platform_mismatch(row: dict, text: str) -> list:
+    """Soft check, NOT a fail: does the reasoning name a source platform
+    the row's own source_type/source_url don't mention? Returned as a
+    list of the mismatched terms found, for main() to print as a NOTE.
+    This is deliberately not auto-failed - it can be a real mismatch, or
+    it can be the rubric describing a different/earlier AI Overview
+    snapshot of the same competitor+keyword. Code can't tell which;
+    that's for you to judge, same as the exit-gate rule that you score
+    the output, not the agent."""
+    known_context = f"{(row.get('source_url') or '')} {(row.get('source_type') or '')}".lower()
+    text_lower = text.lower()
+    return [term for term in PLATFORM_TERMS if term in text_lower and term not in known_context]
+
+
+def verify(result: dict, allowed_ids: set, chunks_by_id: dict) -> str:
     """The verifier, enforced in code rather than just asked for in the
     prompt. Returns a human-readable verdict string starting with PASS
-    or FAIL."""
+    or FAIL.
+
+    Key check (new in v2): cited_fact must be an actual substring of the
+    chunk it claims to be quoted from - not just a reference to a real
+    chunk_id. That's what catches a claim that sounds sourced but isn't:
+    citing a real chunk is easy to fake, quoting it verbatim and having
+    that quote actually be checkable in code is much harder to fake."""
     grounded = result.get("grounded")
-    reasoning = (result.get("reasoning") or "").strip()
+    cited_fact = (result.get("cited_fact") or "").strip()
+    cited_chunk_id = (result.get("cited_chunk_id") or "").strip()
+    my_read = (result.get("my_read") or "").strip()
     used_ids = result.get("used_chunk_ids") or []
 
     if grounded is False:
-        if reasoning.lower().startswith("i don't know"):
+        if my_read.lower().startswith("i don't know"):
             return "PASS"
-        return 'FAIL (grounded=false but reasoning isn\'t "I don\'t know")'
+        return 'FAIL (grounded=false but my_read isn\'t "I don\'t know")'
+
+    # grounded == True from here
+    if not cited_fact:
+        return "FAIL (grounded=true but cited_fact is empty)"
+    if cited_chunk_id not in allowed_ids:
+        return f"FAIL (cited_chunk_id '{cited_chunk_id}' was never shown to it)"
+
+    chunk_text = chunks_by_id.get(cited_chunk_id, "")
+    if normalize(cited_fact) not in normalize(chunk_text):
+        return "FAIL (cited_fact is not an actual quote from cited_chunk_id - likely fabricated)"
 
     if not used_ids:
         return "FAIL (grounded=true but used_chunk_ids is empty)"
     bad = [cid for cid in used_ids if cid not in allowed_ids]
     if bad:
         return f"FAIL (referenced chunk_id(s) never shown to it: {bad})"
+
     return "PASS"
 
 
@@ -274,15 +384,35 @@ def main():
     print()
 
     allowed_ids = {c["chunk_id"] for _, c in top_chunks}
+    chunks_by_id = {c["chunk_id"]: c["text"] for _, c in top_chunks}
     if style_chunk:
         allowed_ids.add(style_chunk["chunk_id"])
-    verdict = verify(result, allowed_ids)
+        chunks_by_id[style_chunk["chunk_id"]] = style_chunk["text"]
+
+    verdict = verify(result, allowed_ids, chunks_by_id)
 
     print(f"VERIFIER: {verdict}")
     print()
-    print("Reasoning:")
-    print(f"  {(result.get('reasoning') or '').strip()}")
+    print("Cited fact (verbatim quote):")
+    print(f"  \"{result.get('cited_fact') or ''}\"")
+    print(f"  (from {result.get('cited_chunk_id') or '(none)'})")
+    print()
+    print("My read:")
+    print(f"  {(result.get('my_read') or '').strip()}")
     print(f"Used chunks: {result.get('used_chunk_ids') or []}")
+
+    mismatch_terms = flag_platform_mismatch(
+        row, f"{result.get('cited_fact', '')} {result.get('my_read', '')}"
+    )
+    if mismatch_terms:
+        print()
+        print(
+            f"NOTE: this reasoning mentions {mismatch_terms}, which this citation's "
+            f"own source_type ('{row.get('source_type')}') / source_url "
+            f"('{row.get('source_url')}') don't show. Could be a different, earlier "
+            f"snapshot of the same competitor+keyword - worth checking before trusting "
+            f"this as-is, not auto-failed."
+        )
 
 
 if __name__ == "__main__":
