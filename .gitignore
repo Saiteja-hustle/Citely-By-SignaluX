@@ -1,5 +1,6 @@
 .env
 data/checks/
 data/reasoning/
+data/action_items/
 __pycache__/
 *.pyc
