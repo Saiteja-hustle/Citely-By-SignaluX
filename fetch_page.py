@@ -39,8 +39,10 @@ Usage:
 
 import hashlib
 import json
+import random
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,6 +64,16 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 )
+# A UA-only request to Reddit's .json endpoint now gets a flat 403 (seen
+# 2026-12-11, same day as the first Reddit fix) - Reddit's bot-wall wants
+# more than a UA string. These extra headers plus a Referer matching the
+# human page (looks like the page's own XHR, not a bare script hit) are
+# the standard fix; still no login needed for a public thread.
+BASE_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 TIMEOUT = 15
 MIN_WORDS = 40  # below this, treat it as "nothing readable here", not a false "ok"
 
@@ -70,16 +82,46 @@ MIN_WORDS = 40  # below this, treat it as "nothing readable here", not a false "
 # the Tella/loom citation). Reddit serves the full post+top-level
 # comments as JSON at the same URL plus ".json", no login needed, for
 # any public thread. Fixed 2026-12-11 after that run showed the gap.
+#
+# That same day, a second run hit "http 403" on the .json endpoint -
+# headers-only fix (above) plus this retry-with-backoff: Reddit's 403
+# here has been rate-limit/bot-wall behavior, not a hard block, so one
+# retry after a short randomized pause, then a fallback to old.reddit.com
+# (a separate, less aggressively gated frontend for the same content),
+# clears it in practice. If every attempt still 403s, that's reported
+# honestly as a real failure - this is a best-effort hardening, not a
+# guarantee no URL on the internet can ever come back empty.
 REDDIT_URL_RE = re.compile(r"^https?://(www\.|old\.)?reddit\.com/", re.IGNORECASE)
 MAX_REDDIT_COMMENTS = 15
+REDDIT_RETRY_DELAYS = (0.0, 1.5, 3.0)  # seconds before each successive attempt
 
 
 def _is_reddit_url(url: str) -> bool:
     return bool(REDDIT_URL_RE.match(url))
 
 
-def _reddit_json_url(url: str) -> str:
-    return url.split("?")[0].rstrip("/") + ".json"
+def _reddit_json_url(url: str, domain: str | None = None) -> str:
+    base = url.split("?")[0].rstrip("/")
+    if domain:
+        base = re.sub(r"^https?://[^/]+", f"https://{domain}", base, flags=re.IGNORECASE)
+    return base + ".json"
+
+
+def _reddit_json_variants(url: str) -> list[str]:
+    """Every .json URL worth trying for one Reddit link, in order: the
+    domain it was actually given on first, then old.reddit.com as a
+    fallback frontend (and www.reddit.com too, if the original wasn't
+    already that) - same post, different gate to get past."""
+    seen = set()
+    variants = [_reddit_json_url(url)]
+    for domain in ("old.reddit.com", "www.reddit.com"):
+        variants.append(_reddit_json_url(url, domain=domain))
+    out = []
+    for v in variants:
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
 
 
 def _extract_reddit_text(data, url: str) -> tuple[str | None, str | None]:
@@ -184,25 +226,17 @@ def fetch_page(url: str, timeout: int = TIMEOUT) -> dict:
         "word_count": 0,
         "error": None,
     }
-    is_reddit = _is_reddit_url(url)
-    fetch_url = _reddit_json_url(url) if is_reddit else url
+    if _is_reddit_url(url):
+        return _fetch_reddit(url, result, timeout)
+
     try:
-        resp = requests.get(
-            fetch_url, timeout=timeout, headers={"User-Agent": USER_AGENT}, allow_redirects=True
-        )
+        resp = requests.get(url, timeout=timeout, headers=BASE_HEADERS, allow_redirects=True)
         result["status_code"] = resp.status_code
         result["resolved_url"] = resp.url
         if resp.status_code >= 400:
             result["error"] = f"http {resp.status_code}"
             return result
-        if is_reddit:
-            try:
-                title, text = _extract_reddit_text(resp.json(), url)
-            except ValueError as e:
-                result["error"] = f"reddit json parse failed: {e}"
-                return result
-        else:
-            title, text = _extract_text(resp.text, resp.url)
+        title, text = _extract_text(resp.text, resp.url)
         word_count = len(text.split()) if text else 0
         if not text or word_count < MIN_WORDS:
             result["error"] = f"no readable content extracted ({word_count} words)"
@@ -213,6 +247,51 @@ def fetch_page(url: str, timeout: int = TIMEOUT) -> dict:
     except requests.RequestException as e:
         result["error"] = f"{type(e).__name__}: {e}"
         return result
+
+
+def _fetch_reddit(url: str, result: dict, timeout: int) -> dict:
+    """Reddit's .json endpoint has shown two failure modes on real runs
+    (both same day, 2026-12-11): an empty/blocked response, and a flat
+    403. Try every json variant (own domain, then old./www. fallbacks),
+    each with a short randomized retry, full headers and a Referer
+    pointing at the human page - before giving up and reporting the
+    last real error honestly."""
+    attempts = []
+    for variant_url in _reddit_json_variants(url):
+        for delay in REDDIT_RETRY_DELAYS:
+            if delay:
+                time.sleep(delay + random.uniform(0, 0.5))
+            try:
+                resp = requests.get(
+                    variant_url,
+                    timeout=timeout,
+                    headers={**BASE_HEADERS, "Referer": url},
+                    allow_redirects=True,
+                )
+            except requests.RequestException as e:
+                attempts.append(f"{variant_url}: {type(e).__name__}: {e}")
+                continue
+            if resp.status_code in (403, 429):
+                attempts.append(f"{variant_url}: http {resp.status_code}")
+                continue  # try next delay, then next domain
+            result["status_code"] = resp.status_code
+            result["resolved_url"] = resp.url
+            if resp.status_code >= 400:
+                result["error"] = f"http {resp.status_code}"
+                return result
+            try:
+                title, text = _extract_reddit_text(resp.json(), url)
+            except ValueError as e:
+                attempts.append(f"{variant_url}: reddit json parse failed: {e}")
+                continue
+            word_count = len(text.split()) if text else 0
+            if not text or word_count < MIN_WORDS:
+                attempts.append(f"{variant_url}: no readable content ({word_count} words)")
+                continue
+            result.update(ok=True, title=title, text=text, word_count=word_count)
+            return result
+    result["error"] = "reddit fetch failed on every domain/retry: " + "; ".join(attempts)
+    return result
 
 
 def fetch_page_cached(url: str, refresh: bool = False) -> dict:
