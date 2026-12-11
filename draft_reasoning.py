@@ -70,12 +70,27 @@ file to pull a real row from (falls back to a stand-in row, flagged
 clearly, if none is found).
 
 Usage:
+  python3 draft_reasoning.py --list
+      Lists every (competitor, keyword, source_type) found in your real
+      data/checks/*.json files, so you can pick one to test.
+
   python3 draft_reasoning.py
+      Runs the original hardcoded example (OBS Studio / best screen
+      recorder for mac) - a vendor_blog self-citation that source-of-
+      truth-v1 doesn't explain, so this one always comes back ungrounded.
+      Good for testing the "I don't know" path, not for judging the
+      reasoning's format/readability.
+
+  python3 draft_reasoning.py "<competitor>" "<keyword>"
+      Runs a specific real row instead - e.g. one that was cited via a
+      Reddit thread, YouTube video or review platform, where source-of-
+      truth-v1 actually has material to ground an answer in.
 """
 
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from classify_citation import bucket_for_chunk, classify, cosine_similarity
@@ -203,6 +218,28 @@ def find_citation_row(keyword: str, competitor_name: str):
                     "_found_in_file": path.name,
                 }
     return None
+
+
+def list_all_rows():
+    """Print every (competitor, keyword, source_type) this script could
+    pick up from data/checks/*.json, so you can choose a row to test
+    instead of always re-testing the hardcoded default. Run:
+      python3 draft_reasoning.py --list"""
+    if not CHECKS_DIR.exists():
+        print(f"No {CHECKS_DIR} folder found - nothing to list (it's gitignored, only exists on your Mac).")
+        return
+    for path in sorted(CHECKS_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        keyword = data.get("keyword")
+        candidates = (data.get("competitors") or []) + (data.get("known_competitors_named") or [])
+        for c in candidates:
+            name = c.get("name")
+            if not name:
+                continue
+            print(f"  {path.name:30s}  keyword={keyword!r:45s}  competitor={name!r:25s}  source_type={c.get('source_type')!r}")
 
 
 def row_to_query_sentence(row: dict) -> str:
@@ -343,6 +380,10 @@ def verify(result: dict, allowed_ids: set, chunks_by_id: dict) -> str:
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] in ("--list", "-l"):
+        list_all_rows()
+        return
+
     if not INDEX_FILE.exists():
         raise SystemExit(f"Missing {INDEX_FILE}. Run embed_corpus.py first.")
 
@@ -352,10 +393,19 @@ def main():
     chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE]
     print(f"Using {len(chunks)} source-of-truth-v1 chunks (rubric-v1 excluded for now - see draft_reasoning.py's v3 note).\n")
 
-    row = find_citation_row(FALLBACK_ROW["keyword"], FALLBACK_ROW["competitor"])
+    # Usage: python3 draft_reasoning.py ["<competitor>" "<keyword>"]
+    # No args -> the original hardcoded example (OBS Studio / best screen
+    # recorder for mac). Run --list first to see what's actually in your
+    # check files and pick a different one to test.
+    if len(sys.argv) >= 3:
+        target_competitor, target_keyword = sys.argv[1], sys.argv[2]
+    else:
+        target_competitor, target_keyword = FALLBACK_ROW["competitor"], FALLBACK_ROW["keyword"]
+
+    row = find_citation_row(target_keyword, target_competitor)
     if row is None:
-        row = dict(FALLBACK_ROW)
-        print("NOTE: no matching real row found in data/checks/ - using the stand-in row (no real URL, page fetch will be skipped).\n")
+        row = {**FALLBACK_ROW, "competitor": target_competitor, "keyword": target_keyword, "source_url": None, "source_type": None}
+        print(f"NOTE: no matching real row found in data/checks/ for {target_competitor!r} / {target_keyword!r} - using a stand-in (no real URL, page fetch will be skipped).\n")
     else:
         print(f"Using real row from {row['_found_in_file']}\n")
 
