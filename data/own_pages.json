@@ -1,0 +1,18 @@
+{
+  "_note": "Real URLs only - own_pages.py refuses to guess one. Fill in the blanks (null) before the action-items script needs them.",
+  "global": {
+    "homepage": "https://cursorclip.com/",
+    "off_site_profiles": {
+      "alternativeto": null,
+      "peerlist": null,
+      "trustmrr": null,
+      "betalist": null
+    }
+  },
+  "by_keyword": {
+    "screen studio alternative": [],
+    "best screen recorder for mac": ["https://cursorclip.com/blog/13-top-screen-recording-mac-apps/"],
+    "loom cheaper alternative": ["https://cursorclip.com/blog/cursorclip-vs-loom/"],
+    "tella alternative": ["https://cursorclip.com/blog/tella-vs-cursorclip-2026-pricing-limits-and-best-fit-for-mac/"]
+  }
+}
