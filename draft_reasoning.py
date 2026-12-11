@@ -210,10 +210,18 @@ def row_to_query_sentence(row: dict) -> str:
     return f"{row['competitor']}, cited via {source_label}, for the keyword {row['keyword']}"
 
 
-def retrieve_top_chunks(chunks: list, query_vector: list, k: int):
+def rank_all_chunks(chunks: list, query_vector: list):
+    """Score every chunk, not just the top-k. Separated out from
+    retrieve_top_chunks so main() can print the full ranking - the only
+    way to actually see whether a relevant chunk missed the top-k, versus
+    just ranking imprecisely within it (two different problems)."""
     scored = [(cosine_similarity(query_vector, c["embedding"]), c) for c in chunks]
     scored.sort(key=lambda pair: pair[0], reverse=True)
-    return scored[:k]
+    return scored
+
+
+def retrieve_top_chunks(chunks: list, query_vector: list, k: int):
+    return rank_all_chunks(chunks, query_vector)[:k]
 
 
 def find_style_chunk(chunks: list):
@@ -359,7 +367,14 @@ def main():
     query_sentence = row_to_query_sentence(row)
     query_vector = model.encode([query_sentence])[0].tolist()
 
-    top_chunks = retrieve_top_chunks(chunks, query_vector, TOP_K)
+    ranked = rank_all_chunks(chunks, query_vector)
+    print(f"Full ranking, all {len(ranked)} source-of-truth-v1 chunks (top {TOP_K} go to the prompt, marked *):")
+    for i, (score, c) in enumerate(ranked):
+        mark = "*" if i < TOP_K else " "
+        print(f"  {mark} {score:.3f}  {c['heading']}")
+    print()
+
+    top_chunks = ranked[:TOP_K]
     bucket, totals, _ = classify(top_chunks)
     style_chunk = None  # rubric-v1 excluded for now - see v3 note; find_style_chunk() kept for when it's back
 
