@@ -35,6 +35,22 @@ Usage:
     python3 fetch_page.py --from-checks       # fetch every new citation URL
                                                # found in data/checks/*.json
     python3 fetch_page.py --from-checks --refresh   # ignore the cache, re-fetch all
+
+Reddit, as of 2026-12-11: a real run on a Reddit thread got 403 on
+every .json variant and retry (see _fetch_reddit). That's very likely
+TLS-fingerprint bot detection, not a header or rate-limit problem -
+requests' TLS handshake doesn't match a real browser's, and no amount
+of header-tuning changes that. The old.reddit.com HTML fallback in
+_fetch_reddit is a patch that may dodge it, not a fix. If Reddit
+fetches keep failing even after that, the actual fix is to stop
+scraping and use Reddit's real OAuth API instead:
+    1. reddit.com/prefs/apps -> create app -> type "script" (free, ~2 min)
+    2. Put REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET in .env
+    3. Fetch via PRAW (pip install praw) instead of requests - this
+       authenticates properly instead of impersonating a browser, so it
+       isn't subject to the same bot-wall at all, and won't silently
+       break again the next time Reddit tightens detection.
+Not wired in yet - ask for it if the HTML fallback isn't enough.
 """
 
 import hashlib
@@ -290,7 +306,37 @@ def _fetch_reddit(url: str, result: dict, timeout: int) -> dict:
                 continue
             result.update(ok=True, title=title, text=text, word_count=word_count)
             return result
-    result["error"] = "reddit fetch failed on every domain/retry: " + "; ".join(attempts)
+
+    # Every .json attempt 403'd - that's very likely TLS-fingerprint bot
+    # detection (requests' TLS handshake doesn't look like a real
+    # browser's; no header fixes that). Last resort before giving up:
+    # old.reddit.com's plain HTML page is server-rendered for actual
+    # browsing (unlike new Reddit's client-hydrated shell that produced
+    # the original "1 word" failure), so it's a different code path that
+    # may not hit the same wall. Not guaranteed - this is still scraping
+    # around a bot-wall, not a real fix (see this file's module docstring
+    # for the actual fix: Reddit's OAuth API via a registered app).
+    html_url = _reddit_json_url(url, domain="old.reddit.com")[: -len(".json")]
+    try:
+        resp = requests.get(
+            html_url, timeout=timeout, headers={**BASE_HEADERS, "Referer": url}, allow_redirects=True
+        )
+        if resp.status_code not in (403, 429) and resp.status_code < 400:
+            title, text = _extract_text(resp.text, resp.url)
+            word_count = len(text.split()) if text else 0
+            if text and word_count >= MIN_WORDS:
+                result.update(
+                    ok=True, title=title, text=text, word_count=word_count,
+                    status_code=resp.status_code, resolved_url=resp.url,
+                )
+                return result
+            attempts.append(f"{html_url} (html fallback): no readable content ({word_count} words)")
+        else:
+            attempts.append(f"{html_url} (html fallback): http {resp.status_code}")
+    except requests.RequestException as e:
+        attempts.append(f"{html_url} (html fallback): {type(e).__name__}: {e}")
+
+    result["error"] = "reddit fetch failed on every domain/retry/fallback: " + "; ".join(attempts)
     return result
 
 
