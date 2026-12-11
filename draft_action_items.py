@@ -67,8 +67,9 @@ import re
 import sys
 from pathlib import Path
 
+import check_citations
 import own_pages
-from draft_reasoning import REASONING_DIR, _slug
+from draft_reasoning import DRAFT_MODEL, REASONING_DIR, _slug
 
 BASE_DIR = Path(__file__).parent
 ACTION_ITEMS_DIR = BASE_DIR / "data" / "action_items"
@@ -109,11 +110,99 @@ def extract_section(heading_line: str) -> str:
 
 
 def task_text(bucket: str) -> str:
-    """The action-chunk's own first bolded lead line, as a concrete
-    starting task - real text from source-of-truth, never invented."""
+    """Deterministic FALLBACK ONLY: the action-chunk's own first bolded
+    lead line. Same text for every keyword that hits this bucket -
+    draft_task() below is the real path; this is what it falls back to
+    when there isn't enough signal to be specific, or on a FAIL verdict."""
     section = extract_section(ACTION_CHUNK_HEADING[bucket])
     m = re.search(r"\*\*(.+?)\*\*", section)
     return m.group(1).strip() if m else section.splitlines()[0].strip()
+
+
+TASK_TOOL = {
+    "name": "draft_task",
+    "description": (
+        "Write ONE concrete task sentence for this action item, specific to the real "
+        "Why material given - not a restatement of the general background playbook."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "grounded": {
+                "type": "boolean",
+                "description": (
+                    "true only if the Why material (and/or own-page note) actually gives "
+                    "enough specific signal to write a task that isn't just generic "
+                    "bucket-level advice. false if there isn't - still fill in `task` with "
+                    "the single most relevant line from the background playbook instead."
+                ),
+            },
+            "task": {
+                "type": "string",
+                "description": "One concrete sentence, 25 words or fewer.",
+            },
+            "based_on": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Which real competitor name(s) from the Why material this task draws "
+                    "on, or 'own page' if it's based on the own-page note. Empty if grounded "
+                    "is false."
+                ),
+            },
+        },
+        "required": ["grounded", "task", "based_on"],
+    },
+}
+
+
+def verify_task(result: dict, known_competitors: list[str]) -> str:
+    """Basic grounding check for a drafted task - not a literal quote-match
+    like 3.4's verify() (a one-line synthesis across several citations
+    isn't a single quotable fact), but the model can't claim to be
+    grounded in a competitor that was never actually in this bucket's
+    citations."""
+    based_on = result.get("based_on") or []
+    known_lower = {c.lower() for c in known_competitors}
+    bogus = [b for b in based_on if b.lower() not in known_lower and b.lower() != "own page"]
+    if bogus:
+        return f"FAIL (based_on references {bogus!r}, not in this bucket's real citations)"
+    if not (result.get("task") or "").strip():
+        return "FAIL (empty task)"
+    return "PASS"
+
+
+def draft_task(keyword: str, bucket: str, records: list[dict], why: str, own_page_note: str) -> tuple:
+    """The real path for Task: one concrete sentence grounded in the
+    bucket's actual Why material, not the static chunk's first line.
+    Returns (verdict, result) - same shape as 3.4's reasoning. Needs a
+    live API call, same as draft_reasoning.py - no sandbox test for the
+    real output, only for verify_task()'s own logic."""
+    chunk_text = extract_section(ACTION_CHUNK_HEADING[bucket])
+    competitors = sorted({r.get("competitor", "?") for r in records})
+    prompt = (
+        f"## Task to write\n"
+        f'Keyword: "{keyword}". Bucket: {bucket} ({BUCKET_TASK_LABEL[bucket]}).\n\n'
+        f"## Why these competitors were cited (already-verified phase-3 reasoning)\n{why}\n\n"
+        f"## Our own current page\n{own_page_note}\n\n"
+        f"## Background playbook for this bucket (general - don't just restate it)\n{chunk_text}\n\n"
+        f"Write ONE concrete task sentence (<=25 words) specific to what's actually in the Why "
+        f"material above - not a restatement of the background playbook. If the Why material and "
+        f"own-page note don't give enough to be specific, set grounded to false and fall back to "
+        f"the single most relevant line from the background playbook instead."
+    )
+    client = check_citations._get_anthropic_client()
+    response = client.messages.create(
+        model=DRAFT_MODEL,
+        max_tokens=512,
+        tools=[TASK_TOOL],
+        tool_choice={"type": "tool", "name": "draft_task"},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    tool_block = next(b for b in response.content if b.type == "tool_use")
+    result = tool_block.input
+    verdict = verify_task(result, competitors)
+    return verdict, result
 
 
 def load_reasoning_for_keyword(keyword: str) -> list[dict]:
@@ -203,13 +292,27 @@ def ready_prompt(keyword: str, bucket: str, records: list[dict]) -> str:
 
 def build_action_item(keyword: str, bucket: str, records: list[dict]) -> dict:
     note = own_page_comparison_note(keyword)
+    why = why_text(records, note)
+    competitors = sorted({r.get("competitor", "?") for r in records})
+
+    task_verdict, task_result = draft_task(keyword, bucket, records, why, note)
+    if task_verdict == "PASS":
+        task = task_result["task"]
+        if not task_result.get("grounded"):
+            task = f"(generic - not enough signal yet) {task}"
+    else:
+        # Same discipline as 3.4: never ship a FAILed draft silently -
+        # fall back to the deterministic chunk line instead.
+        task = f"(fallback - {task_verdict}) {task_text(bucket)}"
+
     return {
         "bucket": bucket,
         "citation_count": len(records),
         "priority": priority_for(records),
-        "task": task_text(bucket),
+        "task": task,
+        "task_verdict": task_verdict,
         "where": where_text(keyword, bucket),
-        "why": why_text(records, note),
+        "why": why,
         "how": extract_section(ACTION_CHUNK_HEADING[bucket]),
         "ready_prompt": ready_prompt(keyword, bucket, records),
     }
