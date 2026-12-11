@@ -42,8 +42,17 @@ One more thing this version adds, as a NOTE rather than a FAIL: if the
 reasoning names a specific platform (reddit, youtube, a forum, etc.)
 that this row's own source_type/source_url don't mention, that's
 flagged for you to look at - it can be a genuine mismatch, or it can be
-the rubric describing an earlier/different AI Overview snapshot of the
-same competitor+keyword. Code can't tell which; you can.
+an earlier/different AI Overview snapshot of the same competitor+keyword.
+Code can't tell which; you can.
+
+v3 change (2026-12-11, same day): dropped rubric-v1 from retrieval
+entirely for now. It's basic/incomplete, and a real run showed it can
+describe an older snapshot that conflicts with the row's own real data
+(see the NOTE above) - confusing when it's the only source, mixed in
+with the much more thorough source-of-truth-v1. So for now, cited_fact
+can only come from source-of-truth-v1. Rubric-v1 stays in the corpus
+file and comes back later once it's built out, to govern judgment -
+this is a retrieval-time filter, not a deletion.
 
 Claude is forced (via a tool call, not free text) to answer with:
   - grounded: true/false - did the retrieved material actually explain
@@ -79,7 +88,8 @@ CHECKS_DIR = BASE_DIR / "data" / "checks"
 ENV_FILE = BASE_DIR / ".env"
 
 TOP_K = 5
-STYLE_CHUNK_ID_SUBSTRING = "how-the-reasoning-itself-should"  # rubric-v1's section 4
+STYLE_CHUNK_ID_SUBSTRING = "how-the-reasoning-itself-should"  # rubric-v1's section 4 - unused for now, see v3 note above
+SOURCE_OF_TRUTH_FILE = "source-of-truth/v1.md"  # the only file retrieval draws from for now
 FETCHED_PAGE_WORD_LIMIT = 600
 DRAFT_MODEL = os.environ.get("REASONING_MODEL", "claude-sonnet-5")
 
@@ -104,12 +114,13 @@ REASONING_TOOL = {
     "name": "draft_reasoning",
     "description": (
         "Write the reasoning for why this citation happened, grounded only in "
-        "the retrieved material you were given below. Never invent a reason "
-        "that isn't traceable to it. If the reference material describes a "
-        "different historical example of this same competitor+keyword than "
-        "the source_type/source_url given above (e.g. the rubric's example "
-        "predates this check), say so in my_read rather than silently "
-        "merging the two."
+        "the retrieved source-of-truth material you were given below. Never "
+        "invent a reason that isn't traceable to it. If the reference material "
+        "describes a different historical example of this same "
+        "competitor+keyword than the source_type/source_url given above, say "
+        "so in my_read rather than silently merging the two. Keep the whole "
+        "answer tight and readable - this is read by a person checking it "
+        "makes sense, not a report."
     ),
     "input_schema": {
         "type": "object",
@@ -127,9 +138,10 @@ REASONING_TOOL = {
                 "type": "string",
                 "description": (
                     "A short quote (a sentence or two), copied EXACTLY as written "
-                    "from ONE of the retrieved chunks below - not paraphrased, not "
-                    "reworded. This is the one piece of evidence your reasoning "
-                    "rests on. Empty string if grounded is false."
+                    "from ONE of the retrieved source-of-truth-v1 chunks below - "
+                    "not paraphrased, not reworded. This is the one piece of "
+                    "evidence your reasoning rests on. Empty string if grounded "
+                    "is false."
                 ),
             },
             "cited_chunk_id": {
@@ -142,11 +154,12 @@ REASONING_TOOL = {
             "my_read": {
                 "type": "string",
                 "description": (
-                    "Your interpretation connecting cited_fact to this specific "
-                    "citation - this is where you're allowed to go beyond the "
-                    "quote. Lead with the insight, per rubric-v1 section 4's "
-                    "style rules. If grounded is false, this must be exactly: "
-                    "I don't know"
+                    "Your interpretation, in 2-4 short sentences, plain language, "
+                    "no filler. Lead with the actual insight/claim, not a restated "
+                    "fact. Explicitly connect three things: what the fetched page "
+                    "itself actually is/shows, what cited_fact says, and your own "
+                    "read tying them to this specific citation. If grounded is "
+                    "false, this must be exactly: I don't know"
                 ),
             },
             "used_chunk_ids": {
@@ -327,7 +340,9 @@ def main():
 
     check_citations.load_env(ENV_FILE)
 
-    chunks = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    all_chunks = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE]
+    print(f"Using {len(chunks)} source-of-truth-v1 chunks (rubric-v1 excluded for now - see draft_reasoning.py's v3 note).\n")
 
     row = find_citation_row(FALLBACK_ROW["keyword"], FALLBACK_ROW["competitor"])
     if row is None:
@@ -346,7 +361,7 @@ def main():
 
     top_chunks = retrieve_top_chunks(chunks, query_vector, TOP_K)
     bucket, totals, _ = classify(top_chunks)
-    style_chunk = find_style_chunk(chunks)
+    style_chunk = None  # rubric-v1 excluded for now - see v3 note; find_style_chunk() kept for when it's back
 
     page = None
     if row.get("source_url"):
