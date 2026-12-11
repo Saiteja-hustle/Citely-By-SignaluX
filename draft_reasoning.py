@@ -87,7 +87,7 @@ INDEX_FILE = BASE_DIR / "data" / "corpus_index.json"
 CHECKS_DIR = BASE_DIR / "data" / "checks"
 ENV_FILE = BASE_DIR / ".env"
 
-TOP_K = 5
+TOP_K = 8  # was 5 - a real run showed the right chunk (1.4) missed top-5 by one slot (0.203 vs 0.213 cutoff)
 STYLE_CHUNK_ID_SUBSTRING = "how-the-reasoning-itself-should"  # rubric-v1's section 4 - unused for now, see v3 note above
 SOURCE_OF_TRUTH_FILE = "source-of-truth/v1.md"  # the only file retrieval draws from for now
 FETCHED_PAGE_WORD_LIMIT = 600
