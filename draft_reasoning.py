@@ -333,6 +333,40 @@ def row_to_query_sentence(row: dict) -> str:
     return f"{row['competitor']}, cited via {source_label}, for the keyword {row['keyword']}"
 
 
+def build_query_text(row: dict, page: dict | None) -> str:
+    """The text actually embedded to rank source-of-truth chunks against.
+
+    v5 fix (2026-12-15): this used to just be row_to_query_sentence() -
+    metadata only (competitor name, source_type, keyword), e.g. "OBS
+    Studio, cited via vendor blog, for the keyword best screen recorder
+    for mac". Retrieval never saw the real cited page's content, only
+    this metadata sentence. That's why Pillar 1 (Articles) - the pillar
+    about content patterns like list structure, self-contained claims,
+    query-intent matching - consistently ranked near the bottom even for
+    a plain vendor-blog citation that pillar is clearly about: there was
+    nothing content-shaped in the query for a content-shaped chunk to
+    match against. Confirmed on the OBS Studio / "best screen recorder
+    for mac" row: Pillar 1: Articles ranked -0.064, the lowest score of
+    all 44 chunks, for a citation that is an article.
+
+    Fix: when the page fetched successfully, fold its title + opening
+    text into the query, so content-pattern chunks have something to
+    match against. Falls back to the metadata-only sentence when there's
+    no URL or the fetch failed - nothing else to embed in that case, and
+    this is exactly when a human should expect weaker retrieval (see
+    gaps.md).
+    """
+    base = row_to_query_sentence(row)
+    if page and page.get("ok") and page.get("text"):
+        title = page.get("title") or ""
+        # ~100-120 words - enough for the embedding model to pick up
+        # topic/structure signal without drowning the short metadata
+        # sentence it's appended to.
+        snippet = page["text"][:600]
+        return f"{base}. Page title: {title}. Page content: {snippet}"
+    return base
+
+
 def rank_all_chunks(chunks: list, query_vector: list):
     """Score every chunk, not just the top-k. Separated out from
     retrieve_top_chunks so main() can print the full ranking - the only
@@ -511,8 +545,22 @@ def main():
 
     from sentence_transformers import SentenceTransformer
 
+    # v5 fix (2026-12-15): fetch the page BEFORE ranking chunks, not after.
+    # Retrieval needs the real page content to match content-pattern
+    # chunks against - see build_query_text(). Printed in the same place
+    # the old fetch block was, just moved earlier.
+    page = None
+    if row.get("source_url"):
+        print(f"Fetching page: {row['source_url']}{' (--refresh, ignoring cache)' if refresh_page else ''}")
+        page = fetch_page_cached(row["source_url"], refresh=refresh_page)
+        if page.get("ok"):
+            print(f"  fetched ok, {page['word_count']} words{' (from cache)' if page.get('_from_cache') else ''}")
+        else:
+            print(f"  fetch failed: {page.get('error')}")
+    print()
+
     model = SentenceTransformer("all-MiniLM-L6-v2")
-    query_sentence = row_to_query_sentence(row)
+    query_sentence = build_query_text(row, page)
     query_vector = model.encode([query_sentence])[0].tolist()
 
     ranked = rank_all_chunks(chunks, query_vector)
@@ -525,16 +573,6 @@ def main():
     top_chunks = ranked[:TOP_K]
     bucket, totals, _ = classify(top_chunks, source_type=row.get("source_type"))
     # style_chunk computed once above (right after all_chunks loads) - not reassigned here, see v4 note
-
-    page = None
-    if row.get("source_url"):
-        print(f"Fetching page: {row['source_url']}{' (--refresh, ignoring cache)' if refresh_page else ''}")
-        page = fetch_page_cached(row["source_url"], refresh=refresh_page)
-        if page.get("ok"):
-            print(f"  fetched ok, {page['word_count']} words{' (from cache)' if page.get('_from_cache') else ''}")
-        else:
-            print(f"  fetch failed: {page.get('error')}")
-    print()
 
     prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk)
 
@@ -628,14 +666,16 @@ def run_all(chunks: list, style_chunk: dict | None, refresh_page: bool = False, 
             continue
 
         try:
-            query_vector = model.encode([row_to_query_sentence(row)])[0].tolist()
-            ranked = rank_all_chunks(chunks, query_vector)
-            top_chunks = ranked[:TOP_K]
-            bucket, _, _ = classify(top_chunks, source_type=row.get("source_type"))
-
+            # v5 fix (2026-12-15): fetch before ranking, same reason as
+            # main() - see build_query_text().
             page = None
             if row.get("source_url"):
                 page = fetch_page_cached(row["source_url"], refresh=refresh_page)
+
+            query_vector = model.encode([build_query_text(row, page)])[0].tolist()
+            ranked = rank_all_chunks(chunks, query_vector)
+            top_chunks = ranked[:TOP_K]
+            bucket, _, _ = classify(top_chunks, source_type=row.get("source_type"))
 
             prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk)
 
