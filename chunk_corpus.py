@@ -2,25 +2,32 @@
 Phase 3, step 1: chunk the two corpus files into retrievable pieces.
 
 What this does, in plain terms: it cuts source-of-truth/v1.md and
-rubric/rubric-v1.md at their own headings (## and ###) into small,
+rubric/rubric-v1.md at their own headings (##, ### and ####) into small,
 self-contained pieces. Each piece becomes one row: which file it came
 from, its heading, and its body text. Nothing is summarized or
 reworded here - this step only cuts, it doesn't understand anything yet.
 
+As of the Dec 15, 2026 reasoning+theory rewrite, source-of-truth/v1.md's
+real retrievable unit is one Theory (#### A1, #### T1, #### B1, #### D1,
+etc.) - that's the level the pipeline should ground cited_chunk_id
+against. #### is now a heading level for this reason; it was ##/###
+only in the old narrative-style doc.
+
 Output: data/corpus_chunks.json, a list of chunk objects:
   {
-    "chunk_id": "source-of-truth-v1::2.1",
+    "chunk_id": "source-of-truth-v1::a1-a-self-contained-claim",
     "file": "source-of-truth/v1.md",
-    "heading": "2.1 What makes one Reddit thread get cited over another",
-    "level": 3,
+    "heading": "A1. A self-contained claim unit is what gets extracted and cited",
+    "level": 4,
     "text": "<heading line>\n\n<body text>",
     "word_count": 412
   }
 
 A heading with fewer than MIN_BODY_WORDS words of actual content under
-it (e.g. a bare "## Part 1: ..." divider with no text before its first
-child heading) is dropped rather than kept as a near-empty chunk - its
-child headings carry the real content.
+it (e.g. a bare "## Pillar 1: ..." divider with only an intro sentence,
+or a "### Theories" divider with no text before its first #### child)
+is dropped rather than kept as a near-empty chunk - its child headings
+carry the real content.
 
 Usage:
   python3 chunk_corpus.py
@@ -38,7 +45,7 @@ CORPUS_FILES = [
 OUTPUT_FILE = BASE_DIR / "data" / "corpus_chunks.json"
 MIN_BODY_WORDS = 10
 
-HEADING_RE = re.compile(r"^(#{2,3})\s+(.*)$")
+HEADING_RE = re.compile(r"^(#{2,4})\s+(.*)$")
 
 
 def slugify(text: str, max_words: int = 6) -> str:
@@ -57,7 +64,7 @@ def chunk_file(path: Path):
     for i, line in enumerate(lines):
         m = HEADING_RE.match(line)
         if m:
-            level = len(m.group(1))  # 2 or 3
+            level = len(m.group(1))  # 2, 3 or 4
             headings.append((i, level, m.group(2).strip()))
 
     chunks = []
@@ -66,6 +73,12 @@ def chunk_file(path: Path):
     #      rubric/rubric-v1.md   -> "rubric-v1" (stem is already "rubric-v1")
 
     dropped = []
+    seen_slugs = set()
+    # Tracks the nearest preceding heading at each level, so a repeated
+    # heading (e.g. every pillar has its own "Contradictions within this
+    # pillar") can be disambiguated with its parent section's slug instead
+    # of silently colliding into one chunk_id.
+    parent_by_level = {}
     for idx, (line_i, level, heading_text) in enumerate(headings):
         start = line_i
         end = headings[idx + 1][0] if idx + 1 < len(headings) else len(lines)
@@ -73,14 +86,42 @@ def chunk_file(path: Path):
         body_text = "\n".join(body_lines).strip()
         word_count = len(body_text.split())
 
+        # Headings at a shallower level than this one are no longer this
+        # heading's ancestors once we've moved past them; clear anything
+        # deeper-or-equal before recording this heading as a potential parent.
+        for lvl in [l for l in parent_by_level if l >= level]:
+            del parent_by_level[lvl]
+
         if word_count < MIN_BODY_WORDS:
             dropped.append(heading_text)
+            parent_by_level[level] = heading_text
             continue
+
+        base_slug = slugify(heading_text)
+        slug = base_slug
+        if slug in seen_slugs:
+            # Collided with an earlier heading in this file (a heading
+            # like "Contradictions within this pillar" repeats once per
+            # pillar) - disambiguate with the nearest parent heading.
+            parent_text = next(
+                (parent_by_level[lvl] for lvl in sorted(parent_by_level, reverse=True)),
+                None,
+            )
+            if parent_text:
+                slug = f"{slugify(parent_text)}-{base_slug}"
+            # If it still collides (shouldn't happen), fall back to a
+            # numeric suffix rather than silently overwriting a chunk_id.
+            n = 2
+            while slug in seen_slugs:
+                slug = f"{base_slug}-{n}"
+                n += 1
+        seen_slugs.add(slug)
+        parent_by_level[level] = heading_text
 
         full_text = f"{heading_text}\n\n{body_text}"
         chunks.append(
             {
-                "chunk_id": f"{source_name}::{slugify(heading_text)}",
+                "chunk_id": f"{source_name}::{slug}",
                 "file": str(path.relative_to(BASE_DIR)),
                 "heading": heading_text,
                 "level": level,
