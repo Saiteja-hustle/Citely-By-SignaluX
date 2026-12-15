@@ -54,6 +54,17 @@ can only come from source-of-truth-v1. Rubric-v1 stays in the corpus
 file and comes back later once it's built out, to govern judgment -
 this is a retrieval-time filter, not a deletion.
 
+v4 change (2026-12-15): rubric-v1.md was rewritten (Part 2 - WHY/TASK
+judgment bars, built from Tj's real PASS/FAIL examples) - the v3
+exclusion was about the OLD rubric's quality, not a standing rule
+against rubric-v1 generally. Re-enabled, but narrowly: only the WHY
+bar section (rubric-v1::why-bar) comes back in, as the always-included
+style_chunk (same mechanism as before - governs HOW grounded/cited_fact/
+my_read should be judged, never itself eligible to be cited_chunk_id).
+source-of-truth-v1 stays the only file in the ranked/citeable pool.
+TASK bar isn't relevant here - that's phase 3's (draft_action_items.py)
+job, not phase 2's.
+
 Claude is forced (via a tool call, not free text) to answer with:
   - grounded: true/false - did the retrieved material actually explain
     this citation, or not?
@@ -120,8 +131,8 @@ REASONING_DIR = BASE_DIR / "data" / "reasoning"
 ENV_FILE = BASE_DIR / ".env"
 
 TOP_K = 8  # was 5 - a real run showed the right chunk (1.4) missed top-5 by one slot (0.203 vs 0.213 cutoff)
-STYLE_CHUNK_ID_SUBSTRING = "how-the-reasoning-itself-should"  # rubric-v1's section 4 - unused for now, see v3 note above
-SOURCE_OF_TRUTH_FILE = "source-of-truth/v1.md"  # the only file retrieval draws from for now
+STYLE_CHUNK_ID_SUBSTRING = "why-bar"  # rubric-v1::why-bar (new Part 2 rubric, 2026-12-15) - see v4 note above
+SOURCE_OF_TRUTH_FILE = "source-of-truth/v1.md"  # retrieval/citation source; rubric-v1 is injected separately (style_chunk), never ranked/cited
 FETCHED_PAGE_WORD_LIMIT = 600
 DRAFT_MODEL = os.environ.get("REASONING_MODEL", "claude-sonnet-5")
 
@@ -466,7 +477,9 @@ def main():
 
     all_chunks = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
     chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE]
-    print(f"Using {len(chunks)} source-of-truth-v1 chunks (rubric-v1 excluded for now - see draft_reasoning.py's v3 note).\n")
+    style_chunk = find_style_chunk(all_chunks)
+    style_note = f"always-included style chunk: {style_chunk['chunk_id']}" if style_chunk else "WARNING: no style chunk found (check STYLE_CHUNK_ID_SUBSTRING)"
+    print(f"Using {len(chunks)} source-of-truth-v1 chunks ({style_note}).\n")
 
     # Usage: python3 draft_reasoning.py [--refresh] ["<competitor>" "<keyword>"]
     # No competitor/keyword -> the original hardcoded example (OBS Studio /
@@ -479,7 +492,7 @@ def main():
     refresh_page = "--refresh" in sys.argv[1:]
 
     if rest and rest[0] == "--all":
-        run_all(chunks, refresh_page=refresh_page)
+        run_all(chunks, style_chunk, refresh_page=refresh_page)
         return
 
     if len(rest) >= 2:
@@ -511,7 +524,7 @@ def main():
 
     top_chunks = ranked[:TOP_K]
     bucket, totals, _ = classify(top_chunks, source_type=row.get("source_type"))
-    style_chunk = None  # rubric-v1 excluded for now - see v3 note; find_style_chunk() kept for when it's back
+    # style_chunk computed once above (right after all_chunks loads) - not reassigned here, see v4 note
 
     page = None
     if row.get("source_url"):
@@ -583,7 +596,7 @@ def main():
     print(f"\nSaved: {saved_path.relative_to(BASE_DIR)}")
 
 
-def run_all(chunks: list, refresh_page: bool = False, refresh_reasoning: bool = False) -> None:
+def run_all(chunks: list, style_chunk: dict | None, refresh_page: bool = False, refresh_reasoning: bool = False) -> None:
     """Batch mode: run every real (competitor, keyword) row found in
     data/checks/ through the same pipeline as the single-row path above,
     skipping any row whose data/reasoning/ file already exists (unless
@@ -624,7 +637,7 @@ def run_all(chunks: list, refresh_page: bool = False, refresh_reasoning: bool = 
             if row.get("source_url"):
                 page = fetch_page_cached(row["source_url"], refresh=refresh_page)
 
-            prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk=None)
+            prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk)
 
             client = check_citations._get_anthropic_client()
             response = client.messages.create(
@@ -639,6 +652,9 @@ def run_all(chunks: list, refresh_page: bool = False, refresh_reasoning: bool = 
 
             allowed_ids = {c["chunk_id"] for _, c in top_chunks}
             chunks_by_id = {c["chunk_id"]: c["text"] for _, c in top_chunks}
+            if style_chunk:
+                allowed_ids.add(style_chunk["chunk_id"])
+                chunks_by_id[style_chunk["chunk_id"]] = style_chunk["text"]
             verdict = verify(result, allowed_ids, chunks_by_id)
 
             save_reasoning(row, bucket, page, result, verdict)
