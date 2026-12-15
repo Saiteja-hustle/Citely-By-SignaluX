@@ -35,6 +35,15 @@ a record of what used to be broken.
 - **Reddit's TLS-fingerprint 403-blocking** in `fetch_page.py` is documented
   but has no OAuth/PRAW fix built. Any citation sourced from a Reddit thread
   fails to fetch real page text.
+- **YouTube fetch only pulls page metadata, not a transcript.** Every YouTube
+  citation checked so far returns "no readable content extracted (~30-40
+  words)" — just the page shell, no video transcript or comments. Since
+  "discussion" bucket citations are heavily YouTube + Reddit, and Reddit is
+  blocked outright (above), this leaves almost the entire discussion bucket
+  with nothing real to ground reasoning in. Needs a transcript fetch (e.g.
+  `youtube-transcript-api` or similar) added to `fetch_page.py` for YouTube
+  URLs specifically. (2026-12-15, found while reviewing the full 82-row
+  `--all` run)
 
 ## Phase 4 — draft_action_items.py (action items)
 
@@ -71,3 +80,17 @@ a record of what used to be broken.
 - ~~Rubric excluded entirely from phase 3 retrieval~~ — re-enabled narrowly
   (WHY bar only, as the always-included style chunk) once the rubric itself
   was rewritten to be worth citing. (2026-12-15)
+- ~~Retrieval query was metadata-only, never saw the actual cited page~~ —
+  `row_to_query_sentence()` built the embedding query from just competitor
+  name + source_type + keyword (e.g. "OBS Studio, cited via vendor blog, for
+  the keyword best screen recorder for mac"). The real fetched page content
+  was only pulled in *after* retrieval, purely to paste into the prompt — it
+  never influenced which chunks got selected. Confirmed cause of Pillar 1
+  (Articles) — the pillar about content patterns: list structure,
+  self-contained claims, intent-matching — consistently ranking near the
+  bottom even for citations that are plainly articles; on the OBS Studio
+  test row it ranked dead last at -0.064. Fixed by `build_query_text()`:
+  when the page fetched successfully, its title + first ~100 words are
+  folded into the query text; `main()` and `run_all()` both now fetch the
+  page *before* ranking chunks, not after. Falls back to the old
+  metadata-only sentence when there's no URL or the fetch failed. (2026-12-15)
