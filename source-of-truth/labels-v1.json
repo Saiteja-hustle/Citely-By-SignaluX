@@ -1,0 +1,779 @@
+{
+  "_meta": {
+    "what": "Machine-readable checker labels for the 84 reasons in source-of-truth/v3.md, keyed by R-id.",
+    "source": "Google Sheet 1baqDr-3RRBHWU_lnSPKt9YjgJ-ZLScBgNMOK9deAYL8, tab 'Checkers v1', exported Dec 17 2026 (84 rows, no edits since first build).",
+    "status": "Claude's draft, NOT yet reviewed by Tj. checker_type, needs, rule, judgment_rubric, use_as and engine_scope are Claude's calls. They are not research text and must never be quoted as evidence.",
+    "from_catalogue": "category, direction, confidence and origin are NOT repeated here; they are copied word for word onto each chunk in data/corpus_chunks.json.",
+    "checker_types": {
+      "RULE": "pass/fail in code from page data",
+      "MIXED": "code finds the evidence, LLM judges it",
+      "JUDGMENT": "LLM judges from page text using judgment_rubric",
+      "EXTERNAL DATA": "needs data we do not hold (rank, Search Console, etc.)",
+      "NO CHECK": "nothing to test on a page"
+    },
+    "use_as": {
+      "Cause candidate": "may be written as a cause",
+      "Cause candidate (caveat: conflicting evidence)": "may be written as a cause, with the conflict stated",
+      "Gate: flag only if it fails": "only worth writing when the page fails it",
+      "Guard: never write as a cause": "never written as a cause",
+      "Context only": "background, not a cause",
+      "No check": "no page test"
+    }
+  },
+  "R001": {
+    "reason": "Unique, first-hand content outweighs other on-page factors (Google)",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Count first-person experience phrases (we tested, I tested, in our test, we measured); count data tables; count images with unique filenames (not stock).",
+    "judgment_rubric": "Does the page show a first-hand viewpoint or original data (own test, own numbers, own screenshots)? Quote the exact line that shows it. If it only repeats what other sites say, fail.",
+    "use_as": "Cause candidate",
+    "engine_scope": "Google"
+  },
+  "R002": {
+    "reason": "Keep facts accurate and current",
+    "checker_type": "RULE",
+    "needs": "raw HTML + headers",
+    "rule": "Pass if any of: visible 'updated/last updated/modified' date; dateModified in Article JSON-LD; Last-Modified header. Output which ones were found.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "Google"
+  },
+  "R003": {
+    "reason": "AI assistants cite fresher pages than Google organic results — except AI Overviews",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Extract datePublished, dateModified, visible date. Output age in days. Do not score; pass the age on as a fact.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "AIO opposite to ChatGPT"
+  },
+  "R004": {
+    "reason": "Recently updated pages earn more ChatGPT citations",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Pass if dateModified (else visible updated date) is under 90 days old today.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "ChatGPT"
+  },
+  "R005": {
+    "reason": "ChatGPT freshness sweet spot is 30-89 days old",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Pass if age from datePublished is 30-89 days.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "ChatGPT"
+  },
+  "R006": {
+    "reason": "Stale price/availability facts break agent trust (Microsoft)",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Only on product/pricing pages: Offer JSON-LD price equals the visible price on the page; priceValidUntil present.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R007": {
+    "reason": "Fact/data density and expert quotes correlate with ChatGPT citations",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Count numeric and percent tokens per 1,000 words; count blockquotes or quote lines followed by a name and title.",
+    "judgment_rubric": "Is each quote attributed to a named, titled person? Quote one example. Unnamed quotes fail.",
+    "use_as": "Cause candidate",
+    "engine_scope": "ChatGPT"
+  },
+  "R008": {
+    "reason": "Keep qualifiers in the same sentence as the claim they qualify",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML",
+    "rule": "",
+    "judgment_rubric": "Find 3 claim sentences with a condition (only, except, if, unless). Is the condition in the same sentence? Pass if all 3 do. Quote any that fail.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R009": {
+    "reason": "Concise 1-2 sentence direct answers plus a clear, summarizing title (Microsoft)",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "For each H2, word count of the first paragraph. Pass if 40 or fewer for most H2s.",
+    "judgment_rubric": "Does the title say what the H1 says, in different words? Pass if a reader would see them as the same answer.",
+    "use_as": "Cause candidate",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R010": {
+    "reason": "Page length — conflicting evidence across engines and sources",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Main-content word count. Flag only if over 5,000. Otherwise output the number as context.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "unspecified"
+  },
+  "R011": {
+    "reason": "Top-1%-cited listicles are longer and updated more often",
+    "checker_type": "RULE",
+    "needs": "raw HTML + history",
+    "rule": "Word count; if a previous snapshot exists, compare dateModified. Without a snapshot, count only.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R012": {
+    "reason": "Direct-answer pages beat indirect pages in blind AI-rater scoring",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Find the H1 or first H2; take the next sentence; pass if it contains the main noun of the target query.",
+    "judgment_rubric": "Is that sentence a direct answer, not a lead-in or definition of the topic? Quote it.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R013": {
+    "reason": "Shorter average sentence length weakly helps ChatGPT citation",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Mean words per sentence over main content. Output the number.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "ChatGPT"
+  },
+  "R014": {
+    "reason": "Brand and entity consistency across a site (Microsoft/Bing, asserted)",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Compare brand name in title, footer, Organization JSON-LD name; sameAs links present. Pass if the name is identical in all.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R015": {
+    "reason": "Answer-first clarity is the single largest citation-lift signal Semrush measured",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML",
+    "rule": "",
+    "judgment_rubric": "For 3 headings: does the first sentence under each state the answer with no lead-in (no 'In today's world', 'Many people wonder')? Pass if 2 of 3 do. Quote the first sentences.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R016": {
+    "reason": "Named-author E-E-A-T bio carries a measured citation lift (Semrush)",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Pass if Person JSON-LD, a byline, or an 'About the author' block exists with a name.",
+    "judgment_rubric": "Does the block name real credentials (role, years, employer)? Quote it. A name alone is a weak pass.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R017": {
+    "reason": "Stats, citations and quotes lift AI-answer visibility up to 40%; keyword stuffing shows near-zero lift",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Count sentences that hold a number AND a link in the same sentence; count named quotes. Output per 1,000 words.",
+    "judgment_rubric": "Is each statistic attributed to a named source? Quote one that is and one that is not.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R018": {
+    "reason": "Citations draw from across a paragraph, not just the first sentence",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML",
+    "rule": "",
+    "judgment_rubric": "Pick the middle sentence of 3 paragraphs. Does each make sense alone, with no 'this', 'it' or 'as above' pointing outside the sentence?",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R019": {
+    "reason": "YMYL / E-E-A-T rater criteria raise the trust bar on sensitive topics",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "On a YMYL page only: pass if author credentials and a disclaimer exist.",
+    "judgment_rubric": "Is the topic medical, financial or legal advice? Yes or no with one reason.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R020": {
+    "reason": "Entity clarity: full name + one-line definition on first mention, then consistent naming",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML",
+    "rule": "",
+    "judgment_rubric": "For 3 named tools or companies: is the first mention followed by a one-line definition, and does the name stay the same later? Quote the first mentions.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R021": {
+    "reason": "One committal claim per paragraph/chunk, no hedging",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Count hedge phrases per 1,000 words (it depends, many factors, may, might, could).",
+    "judgment_rubric": "Take 3 paragraphs. Does each make one plain claim? Quote any that do not.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R022": {
+    "reason": "Headings that semantically match the query are the strongest measured structure signal",
+    "checker_type": "RULE",
+    "needs": "raw HTML + query",
+    "rule": "Embedding similarity between the target query and each H2/H3; also literal word overlap. Output the best heading and the score. Calibrate the threshold on the eval pages.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R023": {
+    "reason": "Question-phrased headings — conflicting evidence across four studies",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Share of H2/H3 that end in ? or start with how/what/why/when. Output the share.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "unspecified"
+  },
+  "R024": {
+    "reason": "More H2 sections correlates with citation, agreement across three sources",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Count H2 elements.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R025": {
+    "reason": "120-180 word sections between headings performed best for ChatGPT; in tension with Google's no-chunking stance",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Word count between consecutive headings; pass share in the 120-180 range. Output the share.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "ChatGPT"
+  },
+  "R026": {
+    "reason": "Cited passages are short and self-contained, usually the first block under a heading",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Pass share of headings whose first paragraph is 40-80 words.",
+    "judgment_rubric": "Is that paragraph a complete statement that makes sense without the heading above it?",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R027": {
+    "reason": "Chunking into tiny pieces is not required — official Google null",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R028": {
+    "reason": "Tables appear on measurably more cited pages, agreement across three sources",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Count table elements that have header cells (th).",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R029": {
+    "reason": "Lists correlate with higher citation across four AI providers",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Count ul/ol elements and li elements in main content.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R030": {
+    "reason": "Don't hide answers in tabs, accordions or images/PDFs (Microsoft)",
+    "checker_type": "RULE",
+    "needs": "rendered DOM + CSS",
+    "rule": "Flag if any block over 40 words is display:none, aria-hidden, or sits in collapsed tabs; flag if main content appears only inside an image or a linked PDF.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R031": {
+    "reason": "FAQ sections and FAQ schema — mixed evidence",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Pass if FAQPage JSON-LD present, or an H2 contains 'FAQ' or 'Frequently Asked'. Output which.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "unspecified"
+  },
+  "R032": {
+    "reason": "Content type drives citation share: listicles lead, alternatives pages lag",
+    "checker_type": "RULE",
+    "needs": "raw HTML + URL",
+    "rule": "Classify page type: URL patterns plus H1 patterns (Best X, X vs Y, Alternatives to, pricing, how to). Output the type.",
+    "judgment_rubric": "",
+    "use_as": "Context only",
+    "engine_scope": "unspecified"
+  },
+  "R033": {
+    "reason": "Comparison pages: low citation share but high rate per retrieval",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Pass if 'vs' in title or H1 AND a comparison table exists.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R034": {
+    "reason": "Engines differ in which content type they cite most",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "unspecified"
+  },
+  "R035": {
+    "reason": "Logical heading hierarchy is common on cited pages (descriptive only)",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Exactly one H1; no skipped heading levels (H2 to H4).",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R036": {
+    "reason": "Self-contained 40-300 word chunks aid retrieval (chunking benchmark)",
+    "checker_type": "MIXED",
+    "needs": "raw HTML",
+    "rule": "Opening answer under each H2 runs 40-300 words; output share passing.",
+    "judgment_rubric": "Does the opening answer read correctly with nothing around it? Quote one.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R037": {
+    "reason": "Real HTML; nothing hidden behind JS-only rendering or accordions",
+    "checker_type": "RULE",
+    "needs": "raw HTML + rendered DOM",
+    "rule": "Compare main-text word count in raw HTML vs rendered DOM. Flag if raw is under 70% of rendered.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "unspecified"
+  },
+  "R038": {
+    "reason": "Query fan-out is Google's own defined mechanism",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML + query",
+    "rule": "",
+    "judgment_rubric": "Write 5 sub-questions a buyer would ask after the target query. How many does the page answer under its own headings? Output N of 5 with the heading for each.",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "Google"
+  },
+  "R039": {
+    "reason": "Writing a page per fan-out query risks Google's scaled-content-abuse policy",
+    "checker_type": "NO CHECK",
+    "needs": "site crawl",
+    "rule": "Site-level, not one page: many near-duplicate thin URLs with similar titles. Skip for single-page runs.",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R040": {
+    "reason": "Long-tail keyword variants aren't needed for Google AI — conflicts with the fan-out-ranking finding below",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R041": {
+    "reason": "Ranking for fan-out sub-queries strongly predicts AI Overview citation",
+    "checker_type": "EXTERNAL DATA",
+    "needs": "rank tracker",
+    "rule": "Needs ranking data for generated sub-queries. Not available on the page.",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R042": {
+    "reason": "Narrow focus beats exhaustive fan-out coverage for ChatGPT — in tension with the fan-out-ranking finding above",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML",
+    "rule": "",
+    "judgment_rubric": "List the H2 topics. How many are on the target topic and how many drift off it? Output N on-topic of M.",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "ChatGPT"
+  },
+  "R043": {
+    "reason": "Retrieval rank is the top ChatGPT citation signal; link authority shows no positive correlation within retrieved pages",
+    "checker_type": "EXTERNAL DATA",
+    "needs": "rank tracker",
+    "rule": "Needs retrieval or ranking position. Not on the page.",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "ChatGPT"
+  },
+  "R044": {
+    "reason": "Query intent predicts cited content type better than industry or engine does",
+    "checker_type": "RULE",
+    "needs": "raw HTML + query",
+    "rule": "Map query to intent (best/alternative/vs = commercial; how/what = informational). Pass if the page type from R032 matches: listicle or alternatives for commercial.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R045": {
+    "reason": "Microsoft: cover the related attributes an agent will fan a single request into",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Only on product pages: price, shipping, availability and constraints present as HTML text or Offer schema. Output which are present.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R046": {
+    "reason": "Citation rate for question-type queries varies hugely by engine",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "unspecified"
+  },
+  "R047": {
+    "reason": "Each engine draws on different sources — optimizing for one doesn't transfer",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "unspecified"
+  },
+  "R048": {
+    "reason": "Avoiding keyword cannibalization reduces competition for a scarce citation slot",
+    "checker_type": "EXTERNAL DATA",
+    "needs": "Search Console",
+    "rule": "Needs the client's query report. Not on the page.",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "unspecified"
+  },
+  "R049": {
+    "reason": "Semantic depth over keyword density: answer the natural follow-up question in your own next paragraph",
+    "checker_type": "JUDGMENT",
+    "needs": "raw HTML",
+    "rule": "",
+    "judgment_rubric": "After 3 claims, does the next paragraph answer the obvious follow-up question, instead of repeating the keyword? Quote the pair.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R050": {
+    "reason": "Internal linking, sitemaps and crawlability are \"foundational,\" per Microsoft, but not independently measured",
+    "checker_type": "RULE",
+    "needs": "site crawl + sitemap",
+    "rule": "Pass if at least 1 inbound internal link from body content (crawl) and URL listed in the XML sitemap.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R051": {
+    "reason": "Google retired its internal-linking guidance page as \"mostly outdated\"",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R052": {
+    "reason": "Contextual two-way internal links associate with more AI Overview citations",
+    "checker_type": "RULE",
+    "needs": "raw HTML + site crawl",
+    "rule": "Count in-content outbound internal links; inbound needs crawl. Output both.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R053": {
+    "reason": "Internal-link count from topically related pages correlates with citation — low-confidence, methodology unverified",
+    "checker_type": "MIXED",
+    "needs": "site crawl",
+    "rule": "Count internal links into the page from other pages.",
+    "judgment_rubric": "Are the linking pages on the same topic? Name 3.",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R054": {
+    "reason": "Topical cluster coverage is indirectly supported; no study directly measures pillar/cluster architecture against AI citation",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "unspecified"
+  },
+  "R055": {
+    "reason": "Category and hub pages are heavily cited for navigational/commercial intent, rarely for informational",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Only on category pages: a crawlable list of products or items in plain HTML (not JS-loaded).",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R056": {
+    "reason": "Reduce duplicate content; use canonical tags",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "rel=canonical present and equal to the page's own URL.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R057": {
+    "reason": "URL structure and site navigation: no AI-citation-specific evidence found — explicit gap",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "unspecified"
+  },
+  "R058": {
+    "reason": "Orphan pages are effectively invisible to AI crawlers reading the link graph",
+    "checker_type": "RULE",
+    "needs": "site crawl",
+    "rule": "Pass if at least 1 inbound internal link from body content, regardless of sitemap.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R059": {
+    "reason": "3-5 internal links per article as a topical-authority practice",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Count body links to other pages on the same domain. Pass if 3-5; output the count.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R060": {
+    "reason": "Pillar + cluster linking exemplified by a real non-SEO case (descriptive, not a controlled study)",
+    "checker_type": "MIXED",
+    "needs": "site crawl",
+    "rule": "Pillar links out to cluster pages and each cluster page links back. Output both counts.",
+    "judgment_rubric": "Are those cluster pages on the pillar's topic?",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R061": {
+    "reason": "Google requires indexing + snippet eligibility + AI-features Search Console enrollment",
+    "checker_type": "RULE",
+    "needs": "headers + raw HTML + robots.txt",
+    "rule": "Pass if HTTP 200, no noindex, no nosnippet, robots.txt allows Googlebot. Any fail blocks citation.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Google"
+  },
+  "R062": {
+    "reason": "Google-Extended does not control AI Overviews/AI Mode inclusion; nosnippet and max-snippet do",
+    "checker_type": "RULE",
+    "needs": "headers + raw HTML + robots.txt",
+    "rule": "Read meta robots, X-Robots-Tag and the Google-Extended rule. Flag nosnippet or max-snippet limits. Google-Extended itself is not a cause.",
+    "judgment_rubric": "",
+    "use_as": "Guard: never write as a cause",
+    "engine_scope": "Google"
+  },
+  "R063": {
+    "reason": "Current AI crawler tokens and robots.txt behavior differ per engine",
+    "checker_type": "RULE",
+    "needs": "robots.txt",
+    "rule": "Parse robots.txt per bot token (GPTBot, OAI-SearchBot, ClaudeBot, Claude-SearchBot, PerplexityBot, Googlebot, Bingbot). Output allowed or blocked for each.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "unspecified"
+  },
+  "R064": {
+    "reason": "Bing/Copilot introduces page-level grounding preference tags",
+    "checker_type": "NO CHECK",
+    "needs": "spec",
+    "rule": "Tag syntax is not confirmed in the catalogue. Do not build until the Microsoft Oct 30 2026 post is read.",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R065": {
+    "reason": "Three most common crawler misconfigurations blocking AI visibility (Microsoft)",
+    "checker_type": "RULE",
+    "needs": "fetch with bot user agents",
+    "rule": "Fetch with each bot's user agent. Pass if 200 and not a challenge page; flag 403 or challenge.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R066": {
+    "reason": "Robots.txt blocking did not reliably remove pages from ChatGPT answers — conflicts with the expected mechanism",
+    "checker_type": "RULE",
+    "needs": "robots.txt",
+    "rule": "Diagnostic only: flag when robots.txt blocks OAI-SearchBot and the page is cited anyway. Not a page-level fix.",
+    "judgment_rubric": "",
+    "use_as": "Context only",
+    "engine_scope": "ChatGPT"
+  },
+  "R067": {
+    "reason": "Most AI crawlers do not execute JavaScript",
+    "checker_type": "RULE",
+    "needs": "raw HTML + rendered DOM",
+    "rule": "Pass if main content, headings and JSON-LD are all present in the raw HTML. Output what is missing.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "unspecified"
+  },
+  "R068": {
+    "reason": "JS-injected schema and hidden markup are not seen by any engine at live fetch except Gemini",
+    "checker_type": "RULE",
+    "needs": "raw HTML + rendered DOM",
+    "rule": "Every key value in JSON-LD (name, price, rating) also appears in visible rendered text.",
+    "judgment_rubric": "",
+    "use_as": "Guard: never write as a cause",
+    "engine_scope": "Gemini exception"
+  },
+  "R069": {
+    "reason": "JS-dependent main text correlates with fewer Gemini citations specifically — unresolved, counter-intuitive against the Gemini-renders-JS finding above",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Main article text present in the raw HTML, not only after client-side JS.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "Gemini"
+  },
+  "R070": {
+    "reason": "Google can process JavaScript content if it isn't blocked, but flags JS sites as more complex",
+    "checker_type": "RULE",
+    "needs": "robots.txt + rendered DOM",
+    "rule": "robots.txt does not block JS or CSS; headless-browser render matches raw content.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Google"
+  },
+  "R071": {
+    "reason": "Core Web Vitals are a pass/fail gate for Google AI surfaces, not a ranking lever above threshold",
+    "checker_type": "RULE",
+    "needs": "PageSpeed/CrUX API",
+    "rule": "LCP 2.5s or less, INP 200ms or less, CLS 0.1 or less. Flag only gross failures.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Google"
+  },
+  "R072": {
+    "reason": "Speed correlates with ChatGPT citation — in tension with the Core Web Vitals finding above, likely confounded with site authority",
+    "checker_type": "RULE",
+    "needs": "PageSpeed/CrUX API",
+    "rule": "Output FCP and INP for the domain. Correlational and confounded with site strength.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "ChatGPT"
+  },
+  "R073": {
+    "reason": "Adding schema markup on its own did not move AI citations in a controlled before/after test",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "application/ld+json present. Note it, but a controlled test showed no lift from adding it.",
+    "judgment_rubric": "",
+    "use_as": "Guard: never write as a cause",
+    "engine_scope": "unspecified"
+  },
+  "R074": {
+    "reason": "JSON-LD presence correlates with higher ChatGPT citation rate by schema type — conflicts with the causal null above",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "List @type values in JSON-LD. Correlational only.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "ChatGPT"
+  },
+  "R075": {
+    "reason": "Google: no special schema.org markup is required for generative AI search",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R076": {
+    "reason": "Microsoft/Bing states schema helps its LLMs understand content — asserted, not quantified, conflicting with the two Google/Ahrefs findings above",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "application/ld+json present with correctly typed entities.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate (caveat: conflicting evidence)",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R077": {
+    "reason": "Google ignores llms.txt entirely",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Google"
+  },
+  "R078": {
+    "reason": "Independent llms.txt adoption and fetch-rate data is uniformly null across five separate datasets",
+    "checker_type": "RULE",
+    "needs": "fetch /llms.txt",
+    "rule": "/llms.txt returns 200 with an H1. Presence alone is not expected to drive citation.",
+    "judgment_rubric": "",
+    "use_as": "Guard: never write as a cause",
+    "engine_scope": "unspecified"
+  },
+  "R079": {
+    "reason": "llms.txt specification details (reference, for the \"if you publish one anyway\" case)",
+    "checker_type": "RULE",
+    "needs": "fetch /llms.txt",
+    "rule": "Only if the file exists: one H1; optional sections use H2.",
+    "judgment_rubric": "",
+    "use_as": "Guard: never write as a cause",
+    "engine_scope": "unspecified"
+  },
+  "R080": {
+    "reason": "Semantic HTML helps accessibility and agents; Google states no measured AI-citation effect",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "main, article and nav elements used; headings in order; form controls labelled.",
+    "judgment_rubric": "",
+    "use_as": "Cause candidate",
+    "engine_scope": "unspecified"
+  },
+  "R081": {
+    "reason": "IndexNow signals freshness to Bing/Copilot only, not Google",
+    "checker_type": "NO CHECK",
+    "needs": "",
+    "rule": "Not detectable from outside unless the IndexNow key is known. Skip for competitors.",
+    "judgment_rubric": "",
+    "use_as": "No check",
+    "engine_scope": "Bing/Copilot"
+  },
+  "R082": {
+    "reason": "Key information must be in plain HTML, not images, PDFs or complex rendering (Microsoft)",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Main content is real text in HTML: word count of text vs images count. Flag if key content is only in an image or PDF.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Microsoft/Bing"
+  },
+  "R083": {
+    "reason": "Claude's web-search connector calls the Brave Search API — a page unreachable to Brave is unreachable to Claude's live citations",
+    "checker_type": "EXTERNAL DATA",
+    "needs": "Brave Search API",
+    "rule": "Check whether the page appears in Brave Search results for the target query.",
+    "judgment_rubric": "",
+    "use_as": "Gate: flag only if it fails",
+    "engine_scope": "Claude"
+  },
+  "R084": {
+    "reason": "Rich-result schema is a CTR/eligibility lever, not a ranking factor (pre-AI baseline)",
+    "checker_type": "RULE",
+    "needs": "raw HTML",
+    "rule": "Schema present for an eligible type (review, product, recipe, FAQ). Classic search CTR lever, not evidence for AI citation.",
+    "judgment_rubric": "",
+    "use_as": "Context only",
+    "engine_scope": "Google (classic)"
+  }
+}

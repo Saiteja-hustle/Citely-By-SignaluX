@@ -510,10 +510,12 @@ def main():
     check_citations.load_env(ENV_FILE)
 
     all_chunks = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-    chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE]
+    # kind == "reason": only the R001-R084 chunks are ranked/citeable. Summary, Sources and Gaps
+    # (kind "meta") sit in the same file but are never in the pool (Dec 17, 2026).
+    chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE and c.get("kind") == "reason"]
     style_chunk = find_style_chunk(all_chunks)
     style_note = f"always-included style chunk: {style_chunk['chunk_id']}" if style_chunk else "WARNING: no style chunk found (check STYLE_CHUNK_ID_SUBSTRING)"
-    print(f"Using {len(chunks)} source-of-truth-v1 chunks ({style_note}).\n")
+    print(f"Using {len(chunks)} source-of-truth reason chunks ({style_note}).\n")
 
     # Usage: python3 draft_reasoning.py [--refresh] ["<competitor>" "<keyword>"]
     # No competitor/keyword -> the original hardcoded example (OBS Studio /
@@ -564,7 +566,7 @@ def main():
     query_vector = model.encode([query_sentence])[0].tolist()
 
     ranked = rank_all_chunks(chunks, query_vector)
-    print(f"Full ranking, all {len(ranked)} source-of-truth-v1 chunks (top {TOP_K} go to the prompt, marked *):")
+    print(f"Full ranking, all {len(ranked)} source-of-truth reason chunks (top {TOP_K} go to the prompt, marked *):")
     for i, (score, c) in enumerate(ranked):
         mark = "*" if i < TOP_K else " "
         print(f"  {mark} {score:.3f}  {c['heading']}")
