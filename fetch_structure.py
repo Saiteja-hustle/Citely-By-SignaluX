@@ -251,6 +251,11 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
     for t in _m.find_all(["nav", "footer", "aside"]):
         t.decompose()
     main_dom_words = _words(_clean(_m.get_text(" ")))
+    # Full main text for the judgment checkers and the reason-writer: one block per line,
+    # nav/footer/aside already removed. Capped so one huge page can't blow the LLM budget.
+    full_text = re.sub(r"[ \t]+", " ", _m.get_text("\n"))
+    full_text = re.sub(r"\n\s*\n+", "\n", full_text).strip()
+    TEXT_CAP = 60000
 
     return {
         "url": url,
@@ -276,6 +281,8 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
         "author": author,
         "hidden_blocks_over_40_words": hidden_blocks,
         "semantic_tags": {t: len(soup.find_all(t)) for t in ("main", "article", "nav", "section")},
+        "text": full_text[:TEXT_CAP],
+        "text_truncated": len(full_text) > TEXT_CAP,
         "word_count": {"main_trafilatura": main_words, "main_dom": main_dom_words,
                        "total_text": _words(body_text_all)},
     }
