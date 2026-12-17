@@ -2,3 +2,4 @@ requests
 anthropic
 trafilatura
 sentence-transformers
+beautifulsoup4
