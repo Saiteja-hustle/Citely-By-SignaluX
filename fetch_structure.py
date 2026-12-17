@@ -38,6 +38,7 @@ except ImportError:
 BASE_DIR = Path(__file__).parent
 HTML_DIR = BASE_DIR / "data" / "html"
 STRUCT_DIR = BASE_DIR / "data" / "structure"
+TEXT_DIR = BASE_DIR / "data" / "text"
 EVAL_FILE = BASE_DIR / "eval_pages.json"
 
 HEADERS = {
@@ -319,6 +320,12 @@ def run_one(url: str, html_file: str | None = None) -> dict:
     (HTML_DIR / f"{_key(url)}.html").write_text(html, encoding="utf-8")
     s = extract_structure(html, url, headers)
     s["http_status"] = status
+    # readable copy of the page text: data/text/<domain>[-<path>].txt
+    TEXT_DIR.mkdir(parents=True, exist_ok=True)
+    u = urlparse(url)
+    slug = re.sub(r"[^A-Za-z0-9.]+", "-", (u.netloc.removeprefix("www.") + u.path).strip("/")).strip("-")
+    (TEXT_DIR / f"{slug}.txt").write_text(s["text"], encoding="utf-8")
+    s["text_file"] = f"data/text/{slug}.txt"
     (STRUCT_DIR / f"{_key(url)}.json").write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
     return s
 
