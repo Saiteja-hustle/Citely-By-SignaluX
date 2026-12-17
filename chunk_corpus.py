@@ -1,26 +1,34 @@
 """
 Phase 3, step 1: chunk the two corpus files into retrievable pieces.
 
-What this does, in plain terms: it cuts source-of-truth/v1.md and
+What this does, in plain terms: it cuts source-of-truth/v3.md and
 rubric/rubric-v1.md at their own headings (##, ### and ####) into small,
 self-contained pieces. Each piece becomes one row: which file it came
 from, its heading, and its body text. Nothing is summarized or
 reworded here - this step only cuts, it doesn't understand anything yet.
 
-As of the Dec 15, 2026 reasoning+theory rewrite, source-of-truth/v1.md's
-real retrievable unit is one Theory (#### A1, #### T1, #### B1, #### D1,
-etc.) - that's the level the pipeline should ground cited_chunk_id
-against. #### is now a heading level for this reason; it was ##/###
-only in the old narrative-style doc.
+As of Dec 17, 2026 the source of truth is the 84-reason catalogue
+(source-of-truth/v3.md). Its real retrievable unit is one reason
+(#### R001 ... #### R084) - that's the level cited_chunk_id is grounded
+against, and every reason carries its own "Check on page" line. Reason
+chunks get the short id source-of-truth-v3::r001. Everything else in that
+file (Summary, Sources, Gaps) is kept as kind "meta": chunked, but never
+citeable. (Before Dec 17 the unit was one Theory, #### A1 etc.)
 
 Output: data/corpus_chunks.json, a list of chunk objects:
   {
-    "chunk_id": "source-of-truth-v1::a1-a-self-contained-claim",
-    "file": "source-of-truth/v1.md",
-    "heading": "A1. A self-contained claim unit is what gets extracted and cited",
+    "chunk_id": "source-of-truth-v3::r002",
+    "file": "source-of-truth/v3.md",
+    "heading": "R002. Keep facts accurate and current",
     "level": 4,
+    "kind": "reason",              # reason | meta (SOT) | rubric
+    "reason_id": "R002",           # reason chunks only, plus the four
+    "category": "Article writing", # fields below, copied word for word
+    "direction": "helps",          # from the chunk's own bullet lines
+    "confidence": "High",
+    "origin": "new research",
     "text": "<heading line>\n\n<body text>",
-    "word_count": 412
+    "word_count": 94
   }
 
 A heading with fewer than MIN_BODY_WORDS words of actual content under
@@ -46,6 +54,8 @@ OUTPUT_FILE = BASE_DIR / "data" / "corpus_chunks.json"
 MIN_BODY_WORDS = 10
 
 HEADING_RE = re.compile(r"^(#{2,4})\s+(.*)$")
+REASON_HEADING_RE = re.compile(r"^(R\d{3})\.\s")
+FIELD_RE = re.compile(r"^- \*\*(Category|Direction|Confidence|Origin):\*\* (.*)$", re.M)
 
 
 def slugify(text: str, max_words: int = 6) -> str:
@@ -69,6 +79,7 @@ def chunk_file(path: Path):
 
     chunks = []
     source_name = path.parent.name + "-" + path.stem if re.fullmatch(r"v\d+", path.stem) else path.stem
+    is_sot = path.parent.name == "source-of-truth"
     # e.g. source-of-truth/v3.md -> "source-of-truth-v3"
     #      rubric/rubric-v1.md   -> "rubric-v1" (stem is already "rubric-v1")
 
@@ -97,7 +108,8 @@ def chunk_file(path: Path):
             parent_by_level[level] = heading_text
             continue
 
-        base_slug = slugify(heading_text)
+        reason_m = REASON_HEADING_RE.match(heading_text) if is_sot else None
+        base_slug = reason_m.group(1).lower() if reason_m else slugify(heading_text)
         slug = base_slug
         if slug in seen_slugs:
             # Collided with an earlier heading in this file (a heading
@@ -119,16 +131,21 @@ def chunk_file(path: Path):
         parent_by_level[level] = heading_text
 
         full_text = f"{heading_text}\n\n{body_text}"
-        chunks.append(
-            {
-                "chunk_id": f"{source_name}::{slug}",
-                "file": str(path.relative_to(BASE_DIR)),
-                "heading": heading_text,
-                "level": level,
-                "text": full_text,
-                "word_count": len(full_text.split()),
-            }
-        )
+        chunk = {
+            "chunk_id": f"{source_name}::{slug}",
+            "file": str(path.relative_to(BASE_DIR)),
+            "heading": heading_text,
+            "level": level,
+            "kind": ("reason" if reason_m else "meta") if is_sot else "rubric",
+        }
+        if reason_m:
+            chunk["reason_id"] = reason_m.group(1)
+            fields = dict(FIELD_RE.findall(body_text))
+            for k in ("Category", "Direction", "Confidence", "Origin"):
+                chunk[k.lower()] = fields.get(k, "")
+        chunk["text"] = full_text
+        chunk["word_count"] = len(full_text.split())
+        chunks.append(chunk)
 
     return chunks, dropped
 

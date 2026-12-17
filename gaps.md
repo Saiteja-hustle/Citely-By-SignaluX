@@ -20,18 +20,35 @@ a record of what used to be broken.
   normalization. A model citing a short id (e.g. `A1`) instead of the full
   `source-of-truth-v1::a1-...` form would FAIL even with a correct quote.
   More likely now that chunk_ids are per-Theory. Not yet fixed.
+  (2026-12-17: ids are now short, `source-of-truth-v3::r001`, but `verify()` is
+  unchanged and still matches exactly.)
+- **The source of truth (`source-of-truth/v3.md`) covers on-page and technical
+  reasons only.** Off-page causes (Reddit and forum threads, YouTube, directory
+  and review listings, backlinks, PR mentions) are Phase 2 of the catalogue's
+  own scope and are not in it, so a competitor cited for one of those will get
+  "I don't know" until they are added. The old Brand Mentions and Discussions
+  theories are in git history only. (2026-12-17)
+- **`source-of-truth/labels-v1.json` is Claude's draft, not reviewed by Tj.**
+  Checker type (rule / mixed / judgment / external data / no check), the exact
+  test, "how to use" and engine scope all come from the Checkers v1 sheet, and
+  are Claude's calls. Nothing may treat them as research. (2026-12-17)
+- **About 24 of the 60 rule and mixed checks need data `fetch_structure.py`
+  does not fetch**: robots.txt, llms.txt, response headers, rendered DOM, site
+  crawl, PageSpeed/CrUX, query text. They must return "unknown", never a
+  guess. About 36 need only the raw HTML (not yet mapped one by one to
+  `fetch_structure.py` fields). (2026-12-17)
+- **`draft_reasoning.py` still picks reasons by embedding top-K.** The agreed
+  design is to run every reason's Check on page against each fetched page
+  (step 5), then have the LLM write 2-3 plain lines from the checks that fired
+  (step 6). Until then, retrieval still works but is not the design. Re-run
+  `embed_corpus.py` on the Mac first. (2026-12-17)
+- **Some reason texts say "above" or "below"** (about 48), which dangle once
+  each reason is its own chunk. Left as written in the catalogue. (2026-12-17)
 - **Embedding precision within a topic bucket is rough.** `all-MiniLM-L6-v2`
   separates topic *areas* correctly but ranks weakly within one area — in one
   real test the single most on-the-nose chunk ranked 4th, not 1st. May need a
   bigger/better model or a re-ranking step later; not urgent. (2026-12-10 day
   log)
-- **Theory A1 (self-contained claim unit) has no direct AEO-study
-  confirmation** — flagged in source-of-truth's own "Known gaps" section.
-  Every supporting example is general IR/retrieval research applied by
-  inference, not a study that tested self-containment on real AEO citations.
-  A1 is currently the most load-bearing Theory for `draft_reasoning.py`'s own
-  grounding, so this is a real weak foundation, not a footnote. X2 (the
-  cross-pillar version) inherits the same gap.
 - **Reddit's TLS-fingerprint 403-blocking** in `fetch_page.py` is documented
   but has no OAuth/PRAW fix built. Any citation sourced from a Reddit thread
   fails to fetch real page text.
@@ -56,7 +73,8 @@ a record of what used to be broken.
   `task_text()` fallback both crash on this. Needs a decision: write new
   action sections into source-of-truth, or have the LLM draft "how" from
   retrieved Theory chunks at runtime instead of a fixed lookup. (2026-12-15,
-  raised, not yet fixed)
+  raised, not yet fixed. 2026-12-17: the file is now `source-of-truth/v3.md`,
+  with 84 reason headings and still none of those three.)
 - **`export_review_sheet.py`'s phase 3 rows are per-bucket-per-keyword**,
   while phase 2's rows are per-citation — they don't line up 1:1 in a
   combined sheet. Needs a join key or a different layout once phase 4 is
@@ -74,6 +92,7 @@ a record of what used to be broken.
 
 ## Resolved
 
+- ~~Theory A1 (self-contained claim unit) had no direct AEO-study confirmation~~ (and X2, which inherited it) — moot: the Theory-based source of truth was replaced by the 84-reason catalogue (`source-of-truth/v3.md`) on 2026-12-17, so A1 and X2 no longer exist. The same caution (an inferred mechanism standing in for a tested one) now lives in each reason's own Confidence and Evidence lines.
 - ~~`task_text()` never reads Why, outputs the same bucket-label line
   regardless of keyword/competitor~~ — fixed by `draft_task()`, which drafts
   per-row from the actual Why material; `task_text()` is now fallback-only.
