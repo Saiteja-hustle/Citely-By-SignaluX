@@ -39,7 +39,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).parent
 CORPUS_FILES = [
-    BASE_DIR / "source-of-truth" / "v1.md",
+    BASE_DIR / "source-of-truth" / "v3.md",
     BASE_DIR / "rubric" / "rubric-v1.md",
 ]
 OUTPUT_FILE = BASE_DIR / "data" / "corpus_chunks.json"
@@ -68,8 +68,8 @@ def chunk_file(path: Path):
             headings.append((i, level, m.group(2).strip()))
 
     chunks = []
-    source_name = path.stem if path.stem != "v1" else path.parent.name + "-" + path.stem
-    # e.g. source-of-truth/v1.md -> "source-of-truth-v1"
+    source_name = path.parent.name + "-" + path.stem if re.fullmatch(r"v\d+", path.stem) else path.stem
+    # e.g. source-of-truth/v3.md -> "source-of-truth-v3"
     #      rubric/rubric-v1.md   -> "rubric-v1" (stem is already "rubric-v1")
 
     dropped = []
