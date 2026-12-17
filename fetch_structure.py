@@ -180,13 +180,13 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
     )
 
     # ---- headings with section word counts + first paragraph ----
-    seq = []
-    for el in main.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"]):
-        if el.name == "p" and _in_chrome(el):
-            continue
-        if el.name != "p" and _in_chrome(el):
-            continue
-        seq.append(el)
+    # Use the whole body (a hero H1 often sits in <header> or outside <main>);
+    # skip only nav/footer/aside so menu and footer headings don't count.
+    def _in_skip(tag) -> bool:
+        return any(p.name in ("nav", "footer", "aside") for p in tag.parents)
+
+    seq = [el for el in (soup.body or soup).find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"])
+           if not _in_skip(el)]
     headings, cur = [], None
     for el in seq:
         if el.name.startswith("h"):
@@ -203,7 +203,7 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
     h1s = [h["text"] for h in headings if h["level"] == 1]
     levels = [h["level"] for h in headings]
     skipped_level = any(b - a > 1 for a, b in zip(levels, levels[1:]))
-    first_p = main.find("p")
+    first_p = next((el for el in seq if el.name == "p" and _words(_clean(el.get_text(" "))) >= 3), None)
 
     # ---- lists / tables ----
     tables = main.find_all("table")
