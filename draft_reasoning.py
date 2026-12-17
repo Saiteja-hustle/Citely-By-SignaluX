@@ -132,7 +132,7 @@ ENV_FILE = BASE_DIR / ".env"
 
 TOP_K = 8  # was 5 - a real run showed the right chunk (1.4) missed top-5 by one slot (0.203 vs 0.213 cutoff)
 STYLE_CHUNK_ID_SUBSTRING = "why-bar"  # rubric-v1::why-bar (new Part 2 rubric, 2026-12-15) - see v4 note above
-SOURCE_OF_TRUTH_FILE = "source-of-truth/v1.md"  # retrieval/citation source; rubric-v1 is injected separately (style_chunk), never ranked/cited
+SOURCE_OF_TRUTH_FILE = "source-of-truth/v3.md"  # retrieval/citation source; rubric-v1 is injected separately (style_chunk), never ranked/cited
 FETCHED_PAGE_WORD_LIMIT = 600
 DRAFT_MODEL = os.environ.get("REASONING_MODEL", "claude-sonnet-5")
 

@@ -15,6 +15,11 @@ A passing Why does three things always, and a fourth conditionally:
 3. **Ties to a real tracked number where one exists** — GSC position, impressions, clicks, "feeds N of M lines," "cited N of M runs."
 4. **Flags confidence, but only on the part that's actually uncertain** — not every line needs a hedge. State what's directly observed as fact. Hedge only the part that isn't confirmed yet.
 
+**Writing rules for the Why text (added Dec 17, 2026):**
+
+- **Never name a catalogue or rule id.** No "R012", no "reason 12", no "check R031 failed". Say what was observed on the page in plain words. Ids belong only in the structured fields (`cited_chunk_id`, `used_chunk_ids`, `cited_fact`), never in the reason itself.
+- **Length: 2 lines by default, 3 when the contrast or the number needs it. Never more.**
+
 Point 4 is the one correction worth naming: it is not "every Why needs a confidence tag." It's "say what you know plainly, flag only what you don't." Example of doing this correctly in one sentence — the rest of the claim is stated flat, only the uncertain clause gets flagged:
 
 > "The 'one-time purchase' group had only 2 tools on 13 Oct (seen once, a hypothesis)."
@@ -33,6 +38,11 @@ Named source (the mod-linked form) → contrast (permanent listing vs. a buried 
 > "Techjockey's Screen Studio alternatives page feeds 3 of the 4 'Paid and one-time' lines in the AI answer. One source behind three lines is the clearest case of a single listing moving the answer."
 
 Named source + exact count (3 of 4) → the leverage insight stated directly, no hedge, because it's a direct count from the observed answer.
+
+**FAIL (ids in the reason)**
+> "R012 and R031 fail on CursorClip's page."
+
+Names a rule id instead of a real source. No contrast against CursorClip's actual page, no number, nothing the reader can check. Fails the id rule and all four points above.
 
 **FAIL (from the current pipeline, not from Tj's material)**
 > "Fits the general pattern, no documented case for this specific competitor."

@@ -73,7 +73,7 @@ from draft_reasoning import DRAFT_MODEL, REASONING_DIR, _slug
 
 BASE_DIR = Path(__file__).parent
 ACTION_ITEMS_DIR = BASE_DIR / "data" / "action_items"
-SOURCE_OF_TRUTH_FILE = BASE_DIR / "source-of-truth" / "v1.md"
+SOURCE_OF_TRUTH_FILE = BASE_DIR / "source-of-truth" / "v3.md"
 
 ACTION_CHUNK_HEADING = {
     "article": "### 1.5 What this means for action: on-page and technical",
