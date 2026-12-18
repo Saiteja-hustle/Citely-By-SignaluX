@@ -90,6 +90,17 @@ def own_url_for(keyword: str) -> tuple[str | None, str]:
     return home, f"no CursorClip page for '{keyword}' yet, using the homepage"
 
 
+def is_usable_cause(check: dict, meta: dict) -> bool:
+    """One rule, shared by contrast() here and draft_reasoning.py (step 6):
+    a reason can be written as a cause only if its label says "Cause
+    candidate" AND its catalogue Direction starts with "helps". Gates
+    (R037, R082, R083) and Context-only reasons (R084) also say "helps",
+    so Direction alone is not enough."""
+    cause = (check.get("use_as") or "").startswith("Cause candidate")
+    helps = (meta.get("direction") or "").lower().startswith("helps")
+    return cause and helps
+
+
 def contrast(theirs: dict, ours: dict, meta: dict) -> list[dict]:
     """Checks the competitor passes and CursorClip fails, ranked (proposal for step 6)."""
     rows = []
@@ -98,10 +109,8 @@ def contrast(theirs: dict, ours: dict, meta: dict) -> list[dict]:
         if not o or t["status"] != "pass" or o["status"] != "fail":
             continue
         m = meta.get(rid, {})
-        cause = t["use_as"].startswith("Cause candidate")
-        helps = (m.get("direction") or "").lower().startswith("helps")
         rows.append({"id": rid, "reason": t["reason"], "theirs": t["value"], "ours": o["value"],
-                     "usable_as_cause": cause and helps, "confidence": m.get("confidence", "?"),
+                     "usable_as_cause": is_usable_cause(t, m), "confidence": m.get("confidence", "?"),
                      "direction": m.get("direction", "?")})
     rows.sort(key=lambda r: (not r["usable_as_cause"], CONF_RANK.get(r["confidence"], 5), r["id"]))
     return rows

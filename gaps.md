@@ -107,7 +107,43 @@ a record of what used to be broken.
   already skips the url-hash files harmlessly (no `keyword` key), but worth a
   rename later if it gets confusing. (2026-12-18)
 
+- **Step 6 does not run judgment checks yet.** The design says judgment
+  reasons (status `needs_llm`, e.g. R008, R015, R018) go to the LLM with only
+  that reason's chunk. `draft_reasoning.py` currently uses only reasons that
+  PASSED in code, so judgment-only reasons can never be a cause. (2026-12-18)
+- **Ranking rule 3 is not built.** The proposed ranking says a cause the
+  competitor passes and CursorClip fails should rank higher. Step 6 ranks by
+  Confidence only; the contrast logic exists in `run_checks.py` but is not
+  wired in. Needs Tj's call. (2026-12-18)
+- **Google redirect links (`google.com/goto?url=...`) are never resolved.**
+  Step 6 answers these "I don't know" without a fetch, because checking
+  Google's redirect page would describe Google, not the competitor. The real
+  URL is still unknown (affects Tella, ScreenKite, Setapp, Capptivo rows in
+  the Dec 17 run). (2026-12-18)
+- **`locked.md` still says `TOP_K = 8`**, which no longer exists: step 6
+  selects reasons by checks that passed, not by top-K similarity. Tj's file,
+  not edited. (2026-12-18)
+
 ## Resolved
+
+- ~~Rubric WHY bar sat in `allowed_ids`, so the model could cite it~~ (conflicted
+  with the locked "rubric is never citeable" rule) — step 6 shows it as a
+  writing instruction only; the verifier rejects any citation of it. (2026-12-18)
+- ~~`verify()` false FAILs when the model dropped the `source-of-truth-v3::`
+  prefix~~ — the tool schema now restricts `cited_chunk_id` and
+  `used_chunk_ids` to the exact chunk ids shown (JSON-schema enum), so a
+  shortened id can't be returned. `verify()` itself unchanged. (2026-12-18)
+- ~~`--all` mixed every day's check files and reused old saved reasoning~~ —
+  it read every `prompt*_*.json` (Dec 15 + 17 + 18 rows together) and skipped
+  any row with a saved file, so old embedding-era reasoning would have been
+  reused; `--refresh` only re-fetched pages despite the docstring. Now: newest
+  file per prompt (or `--date`), records stamped `pipeline: step6-checks-v1`
+  and re-run when the pipeline or URL differs, `--refresh` re-runs too.
+  (2026-12-18)
+- ~~Step 5 branch was missing the five step-4 fixes~~ — cherry-picked from
+  the remote `step4-fetch-structure` branch (3b37c4e 6256992 401eb6b 2216388
+  1c540d2). Without them `checks_v1.py` silently got no `text` and no
+  `visible_text_dates`. (2026-12-18)
 
 - ~~Bucket classification (article/discussion/backlink) silently broke for the
   v3 catalogue~~ — `classify_citation.classify()` read a leading "1."/"2."/"3."
