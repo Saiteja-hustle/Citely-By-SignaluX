@@ -72,6 +72,35 @@ a record of what used to be broken.
   URLs specifically. (2026-12-15, found while reviewing the full 82-row
   `--all` run)
 
+- **Dec 18 first real step 6 run: 6 of 21 Haiku answers FAILed the verifier**
+  (best screen recorder for mac: Screen Studio, Setapp; loom cheaper
+  alternative: Tella; tella alternative: ScreenPal, Camtasia; video bitrate
+  calculator: dr-lex). `verify()` was right each time. Four quoted the page text
+  or the "what the check found" line instead of the reason text (e.g. Tella's own
+  tagline, `query_intent: commercial`); two shortened the reason wording
+  (`dateModified in JSON-LD` vs `dateModified in Article JSON-LD`). Fix built:
+  explicit QUOTE RULE and labelled REASON TEXT in the prompt, plus one retry that
+  tells the model what was wrong; a saved FAIL is now re-run next time. Not yet
+  proven on a real run. Check the retry rate after the re-run. (2026-12-18)
+- **R009 passes with almost no evidence on tiny pages, and step 6 still sends it
+  as a cause.** Vmaker (a bare "Register" sign-up screen, no H2s), OpenScreen
+  (1 of 1 H2) and Borumi (one H2) all got R009 ("concise direct answers") as the
+  reason. The Vmaker answer even admits it "passes only vacuously", yet it is
+  shown as a PASS row. Likely fix is a minimum-sections rule in the step 5 check
+  (or in the cause-usable gate) so a one-H2 page can't count as a pass. Needs
+  Tj's call on the threshold. (2026-12-18)
+- **Nothing checks the factual claims inside `my_read`, only the quote.**
+  `verify()` proves `cited_fact` is real reason text. It does not prove that what
+  `my_read` says about the page is true. Example to spot-check: the Setapp row
+  says Setapp's own article picks CleanShot X as "best overall", plus "last
+  updated" dates on TechRadar and Setapp. Those came from the fetched page text
+  but weren't verified by hand. Until a rule-based check exists (for example,
+  numbers and dates in `my_read` must appear in the page text), Tj verifies these
+  rows in the sheet before anything goes out. (2026-12-18)
+- **"Used Chunk IDs" column is blank in the "December 18th run" sheet tab.** The
+  print command used to read the saved files didn't include `used_chunk_ids`.
+  Fill from `data/reasoning/` on the next pass. (2026-12-18)
+
 ## Phase 4 — draft_action_items.py (action items)
 
 - **BLOCKING: `ACTION_CHUNK_HEADING` points at dead headings.** It maps each

@@ -184,6 +184,8 @@ def is_current(row: dict) -> bool:
         rec = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return False
+    if str(rec.get("verdict", "")).startswith("FAIL"):
+        return False  # a failed row is always re-run; passed rows stay saved
     return rec.get("pipeline") == PIPELINE and rec.get("source_url") == row.get("source_url")
 
 
@@ -204,6 +206,8 @@ def save_reasoning(row: dict, out: dict) -> Path:
         "llm_called": out["llm_called"],
         "skip_reason": out["skip_reason"],
         "verdict": out["verdict"],
+        "retried": out.get("retried", False),
+        "first_attempt": out.get("first_attempt"),
         "notes": out["notes"],
         "result": out["result"],
         "all_passed_reasons": [
@@ -309,8 +313,10 @@ def build_tool(allowed_ids: list[str]) -> dict:
                 "cited_fact": {
                     "type": "string",
                     "description": (
-                        "A short quote copied EXACTLY, word for word, from the text of the "
-                        "reason chunk named in cited_chunk_id. Empty if grounded is false."
+                        "A short quote copied EXACTLY, word for word, from the REASON TEXT of "
+                        "the chunk named in cited_chunk_id. Never from the page text or the "
+                        "'what the check found' line, and never shortened or reworded. "
+                        "Empty if grounded is false."
                     ),
                 },
                 "cited_chunk_id": {"type": "string", "enum": allowed_ids + [""]},
@@ -349,13 +355,21 @@ def build_prompt(row: dict, bucket: str, structure: dict, sent: list, reason_chu
         f"Text (first {min(len(words), PAGE_WORD_LIMIT)} of {len(words)} words):",
         " ".join(words[:PAGE_WORD_LIMIT]) or "(no main text extracted)",
         "",
+        "## QUOTE RULE (read before answering)",
+        "cited_fact must be copied word for word from the REASON TEXT of one reason below.",
+        "It must NOT come from the cited page text above, and NOT from the 'What the check found' lines.",
+        "Those two only help you write my_read. Do not shorten, reword or merge sentences in the quote.",
+        "Pick one whole sentence or phrase that appears exactly in the REASON TEXT of the chunk you cite.",
+        "",
         f"## Reasons whose check PASSED on this page and can be a cause (top {len(sent)}, strongest first)",
     ]
     for r in sent:
         chunk = reason_chunks[r["id"]]
         lines += [
             f"### chunk_id: {chunk['chunk_id']}  (confidence {r['confidence']})",
-            f"What the check found on this page: {_short(r['value'])}" + (f" ({r['note']})" if r.get("note") else ""),
+            f"What the check found on this page (evidence about the page - NEVER quote this): {_short(r['value'])}"
+            + (f" ({r['note']})" if r.get("note") else ""),
+            "REASON TEXT (cited_fact must be copied exactly from here):",
             chunk["text"],
             "",
         ]
@@ -490,7 +504,36 @@ def run_one_row(row: dict, labels: dict, reason_chunks: dict, style_chunk, refre
             out["verdict"] = f"FAIL (no tool call returned, stop_reason={response.stop_reason})"
             return out
         out["result"] = block.input
+        verdict = verify(out["result"], set(allowed), text_by_id)
+
+        # One retry on a failed quote, telling the model exactly what was wrong.
+        # verify() is unchanged: it judges the retry the same way as the first try.
+        if verdict.startswith("FAIL"):
+            out["first_attempt"] = {"verdict": verdict, "result": out["result"]}
+            feedback = (
+                prompt
+                + "\n\n## YOUR PREVIOUS ANSWER WAS REJECTED\n"
+                + f"Reason: {verdict}\n"
+                + f"You quoted: \"{out['result'].get('cited_fact', '')}\"\n"
+                + "That text is not an exact quote from the REASON TEXT of the chunk you cited. "
+                + "Answer again. Copy a sentence or phrase exactly as written from the REASON TEXT "
+                + "(not the page, not the check finding). If no sentence fits, set grounded=false."
+            )
+            retry = check_citations._get_anthropic_client().messages.create(
+                model=DRAFT_MODEL,
+                max_tokens=1024,
+                tools=[build_tool(allowed)],
+                tool_choice={"type": "tool", "name": "draft_reasoning"},
+                messages=[{"role": "user", "content": feedback}],
+            )
+            out["retried"] = True
+            rblock = next((b for b in retry.content if b.type == "tool_use"), None)
+            if rblock is not None:
+                out["result"] = rblock.input
+                verdict = verify(out["result"], set(allowed), text_by_id)
         out["notes"] = soft_notes(row, out["result"])
+        out["verdict"] = verdict
+        return out
 
     out["verdict"] = verify(out["result"], set(allowed), text_by_id)
     return out
@@ -571,6 +614,8 @@ def run_all(labels: dict, reason_chunks: dict, style_chunk, date: str | None, re
             llm += out["llm_called"]
             why = f"no LLM: {out['skip_reason']}" if out["skip_reason"] else f"{sum(r['sent_to_llm'] for r in out['passed'])} reasons sent"
             note = f"  [{len(out['notes'])} note(s)]" if out["notes"] else ""
+            if out.get("retried"):
+                note += "  [retried]"
             print(f"  {out['verdict'][:50]:50s} [{out['bucket']:<10}] {label}  ({why}){note}")
         except Exception as e:  # noqa: BLE001
             failed += 1

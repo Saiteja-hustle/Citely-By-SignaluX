@@ -92,6 +92,40 @@ dr.check_citations._get_anthropic_client = lambda: SimpleNamespace(messages=Simp
     create=lambda **kw: SimpleNamespace(content=[], stop_reason="max_tokens")))
 check("no tool call -> FAIL, no crash", dr.run_one_row(row, labels, rc, style, False)["verdict"].startswith("FAIL (no tool call"))
 
+# 7b. stricter prompt wording: quote rule + labelled reason text
+calls.clear()
+dr.check_citations._get_anthropic_client = mock_client(honest)
+dr.run_one_row(row, labels, rc, style, False)
+pr = calls[0]["messages"][0]["content"]
+cf = calls[0]["tools"][0]["input_schema"]["properties"]["cited_fact"]["description"]
+check("prompt has QUOTE RULE + REASON TEXT label + never-quote-check-finding", "QUOTE RULE" in pr and "REASON TEXT" in pr and "NEVER quote this" in pr)
+check("tool description says never from the page text", "Never from the page text" in cf)
+
+# 7c. one retry on a failed quote: bad first, good second -> PASS, retried, exactly 2 calls
+calls.clear()
+state = {"n": 0}
+def bad_then_good(kw):
+    state["n"] += 1
+    return {**honest(kw), "cited_fact": "Screen Studio is a macOS screen recorder."} if state["n"] == 1 else honest(kw)
+dr.check_citations._get_anthropic_client = mock_client(bad_then_good)
+o = dr.run_one_row(row, labels, rc, style, False)
+check("bad then good -> PASS after retry", o["verdict"] == "PASS" and o.get("retried") is True)
+check("retry = exactly 2 LLM calls", len(calls) == 2)
+check("retry prompt tells the model what was wrong", "REJECTED" in calls[1]["messages"][0]["content"] and "Screen Studio is a macOS screen recorder." in calls[1]["messages"][0]["content"])
+check("first failed attempt kept for review", o["first_attempt"]["verdict"].startswith("FAIL"))
+
+# 7d. bad twice -> FAIL, still only ONE retry (2 calls total)
+calls.clear()
+dr.check_citations._get_anthropic_client = mock_client(lambda kw: {**honest(kw), "cited_fact": "not in the reason text at all"})
+o = dr.run_one_row(row, labels, rc, style, False)
+check("bad twice -> FAIL, never more than 1 retry", o["verdict"].startswith("FAIL") and len(calls) == 2)
+
+# 7e. a PASS never retries
+calls.clear()
+dr.check_citations._get_anthropic_client = mock_client(honest)
+o = dr.run_one_row(row, labels, rc, style, False)
+check("PASS -> no retry, 1 call", len(calls) == 1 and not o.get("retried"))
+
 # 8. date selection + newest-per-prompt + cache staleness
 with tempfile.TemporaryDirectory() as d:
     d = Path(d); dr.CHECKS_DIR = d; dr.REASONING_DIR = d / "reasoning"
@@ -107,5 +141,7 @@ with tempfile.TemporaryDirectory() as d:
     p.write_text(json.dumps({"pipeline": dr.PIPELINE, "source_url": r["source_url"]}))
     check("same pipeline + same URL is current", dr.is_current(r))
     check("same pipeline + different URL is NOT current", not dr.is_current({**r, "source_url": "https://b.example/"}))
+    p.write_text(json.dumps({"pipeline": dr.PIPELINE, "source_url": r["source_url"], "verdict": "FAIL (cited_fact is not an actual quote)"}))
+    check("saved FAIL is NOT current (gets re-run)", not dr.is_current(r))
 
 print(f"\n{fails} failed"); sys.exit(1 if fails else 0)
