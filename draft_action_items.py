@@ -28,10 +28,12 @@ Flow, per keyword of one day:
   6. Verifier (code, rule-based). Every item: fields non-empty; at most 3; one
      item per signal; `where` is "page targeting: <keyword>" or "site-wide";
      the quote is real text from the reason's Explanation line
-     (draft_reasoning.verify(), unchanged) and at least MIN_QUOTE_WORDS words;
-     no rule ids; every number in task/why appears in the input; priority
-     equals the code's value. On FAIL: one retry with the reason fed back.
-     Still FAIL -> that batch is dropped and shown as "no action".
+     (draft_reasoning.verify(), unchanged); no rule ids; every number in
+     task/why appears in the input; priority equals the code's value.
+     Checked per item: passing items are kept. If any item fails, one retry
+     with the failures fed back; the retry can only fill signals still
+     missing. An item that fails twice is dropped and its signal is shown as
+     "no action" with the failure reason. Other items in the batch stay.
 
 Usage:
   python3 draft_action_items.py --date 2026-12-18 --dry-run   # signals + priorities + call count, no LLM
@@ -64,7 +66,6 @@ MODEL = dr.DRAFT_MODEL  # Haiku by default (REASONING_MODEL env var overrides)
 MAX_ITEMS = 3            # per LLM call (= per batch of signals)
 MAX_P3_PER_SIGNAL = 4    # phase 3 lines shown per signal in the prompt
 MIN_SECTIONS = 3         # thin-page rule: H2s with a paragraph under them
-MIN_QUOTE_WORDS = 5
 ACTION_BUCKETS = {"article"}  # on-page/technical only; discussion + backlink on hold
 SITE_WIDE = "site-wide"
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
@@ -272,7 +273,7 @@ Rules:
 - why: 2 sentences, 3 at most. Say what the cited pages do (name at least one), then why that gets
   pages cited (from the QUOTE TEXT). Plain words.
 - based_on_chunk_id: the chunk_id of the signal this item comes from.
-- cited_fact: copied word for word from that signal's QUOTE TEXT, at least {MIN_QUOTE_WORDS} words.
+- cited_fact: copied word for word from that signal's QUOTE TEXT.
   Never from the reason title, the page or a check finding.
 - On-page and technical only. No submissions, outreach, backlinks, Reddit or YouTube work.
 - Never invent a number, date, price, title or fact that is not in the INPUT. Never name a rule id like R009.
@@ -304,8 +305,8 @@ def build_tool(signal_chunk_ids: list[str], allowed_where: list[str]) -> dict:
                             "why": {"type": "string", "description": "2 sentences, 3 max. Only facts from the INPUT."},
                             "based_on_chunk_id": {"type": "string", "enum": signal_chunk_ids},
                             "cited_fact": {"type": "string", "description": (
-                                f"Copied EXACTLY, word for word, from the QUOTE TEXT of based_on_chunk_id, "
-                                f"at least {MIN_QUOTE_WORDS} words. Never the reason title, the page or a check finding.")},
+                                "Copied EXACTLY, word for word, from the QUOTE TEXT of based_on_chunk_id. "
+                                "Never the reason title, the page or a check finding.")},
                         },
                         "required": ["task", "where", "why", "based_on_chunk_id", "cited_fact"],
                     },
@@ -326,44 +327,54 @@ def allowed_where(job: dict) -> list[str]:
     return [where_for(job["keyword"]), SITE_WIDE]
 
 
-def verify_items(items: list[dict], job: dict) -> str:
-    if not items:
-        return "FAIL (no items returned although signals exist)"
-    if len(items) > MAX_ITEMS:
-        return f"FAIL ({len(items)} items, max {MAX_ITEMS})"
+def verify_item(it: dict, job: dict) -> str:
+    """'PASS' or 'FAIL (reason)' for one item."""
     by_cid = {g["chunk_id"]: g for g in job["signals"]}
-    quote_by_id = {cid: g["quote_text"] for cid, g in by_cid.items()}
-    wheres = set(allowed_where(job))
-    input_numbers = _numbers(job["input_text"])
-    cids = [it.get("based_on_chunk_id") for it in items]
-    if len(cids) != len(set(cids)):
-        return "FAIL (two items for the same signal - one item per signal)"
-    for i, it in enumerate(items, 1):
-        for f in ("task", "where", "why", "based_on_chunk_id", "cited_fact", "priority"):
-            if not str(it.get(f) or "").strip():
-                return f"FAIL (item {i}: '{f}' is empty)"
-        if it["where"] not in wheres:
-            return f"FAIL (item {i}: where '{it['where']}' is not an allowed value)"
-        if it["based_on_chunk_id"] not in by_cid:
-            return f"FAIL (item {i}: chunk id is not one of the signals)"
-        quote_check = dr.verify({"grounded": True, "cited_fact": it["cited_fact"],
-                                 "cited_chunk_id": it["based_on_chunk_id"], "my_read": it["why"],
-                                 "used_chunk_ids": [it["based_on_chunk_id"]]},
-                                set(by_cid), quote_by_id)
-        if not quote_check.startswith("PASS"):
-            detail = quote_check[6:-1] if quote_check.startswith("FAIL (") else quote_check
-            return f"FAIL (item {i}: {detail} - quote must come from the QUOTE TEXT, the Explanation line)"
-        if len(it["cited_fact"].split()) < MIN_QUOTE_WORDS:
-            return f"FAIL (item {i}: quote shorter than {MIN_QUOTE_WORDS} words)"
-        if dr.RULE_ID_RE.search(f"{it['task']} {it['why']}"):
-            return f"FAIL (item {i}: names a rule id)"
-        invented = sorted(_numbers(f"{it['task']} {it['why']}") - input_numbers)
-        if invented:
-            return f"FAIL (item {i}: number(s) {invented} not in the input)"
-        expected = by_cid[it["based_on_chunk_id"]]["priority"]
-        if it["priority"] != expected:
-            return f"FAIL (item {i}: priority {it['priority']} != code's {expected})"
+    for f in ("task", "where", "why", "based_on_chunk_id", "cited_fact", "priority"):
+        if not str(it.get(f) or "").strip():
+            return f"FAIL ('{f}' is empty)"
+    if it["where"] not in set(allowed_where(job)):
+        return f"FAIL (where '{it['where']}' is not an allowed value)"
+    if it["based_on_chunk_id"] not in by_cid:
+        return "FAIL (chunk id is not one of the signals)"
+    quote_check = dr.verify({"grounded": True, "cited_fact": it["cited_fact"],
+                             "cited_chunk_id": it["based_on_chunk_id"], "my_read": it["why"],
+                             "used_chunk_ids": [it["based_on_chunk_id"]]},
+                            set(by_cid), {cid: g["quote_text"] for cid, g in by_cid.items()})
+    if not quote_check.startswith("PASS"):
+        detail = quote_check[6:-1] if quote_check.startswith("FAIL (") else quote_check
+        return f"FAIL ({detail} - quote must come from the QUOTE TEXT, the Explanation line)"
+    if dr.RULE_ID_RE.search(f"{it['task']} {it['why']}"):
+        return "FAIL (names a rule id)"
+    invented = sorted(_numbers(f"{it['task']} {it['why']}") - _numbers(job["input_text"]))
+    if invented:
+        return f"FAIL (number(s) {invented} not in the input)"
+    expected = by_cid[it["based_on_chunk_id"]]["priority"]
+    if it["priority"] != expected:
+        return f"FAIL (priority {it['priority']} != code's {expected})"
     return "PASS"
+
+
+def verify_items(items: list[dict], job: dict) -> tuple[list[dict], dict]:
+    """Per-item check. Returns (passing items, {chunk_id or '#n': failure}).
+    Only the first MAX_ITEMS items and the first item per signal are considered."""
+    kept, failed = [], {}
+    if not items:
+        return [], {"_batch": "FAIL (no items returned although signals exist)"}
+    for i, it in enumerate(items, 1):
+        key = it.get("based_on_chunk_id") or f"#{i}"
+        if i > MAX_ITEMS:
+            failed[f"#{i}"] = f"FAIL (more than {MAX_ITEMS} items)"
+            continue
+        if any(k.get("based_on_chunk_id") == key for k in kept):
+            failed[f"#{i}"] = "FAIL (second item for the same signal)"
+            continue
+        v = verify_item(it, job)
+        if v == "PASS":
+            kept.append(it)
+        else:
+            failed[key] = v
+    return kept, failed
 
 
 def attach_priority(items: list[dict], job: dict) -> list[dict]:
@@ -382,6 +393,13 @@ def _call(prompt: str, tool: dict) -> list[dict] | None:
     return None if block is None else list(block.input.get("items") or [])
 
 
+def _verdict(kept: list[dict], failed: dict, job: dict) -> str:
+    missing = len(job["signals"]) - len(kept)
+    if not failed:
+        return "PASS" if not missing else f"PASS ({missing} signal(s) without an item)"
+    return f"PARTIAL ({len(kept)} kept, {len(failed)} failed)" if kept else "FAIL (" + "; ".join(failed.values()) + ")"
+
+
 def draft_items(job: dict, examples: list[dict], show_prompt: bool = False) -> dict:
     prompt = build_prompt(job, examples)
     if show_prompt:
@@ -390,18 +408,30 @@ def draft_items(job: dict, examples: list[dict], show_prompt: bool = False) -> d
     out = {"llm_calls": 1, "retried": False, "first_attempt": None}
     items = _call(prompt, tool)
     items = attach_priority(items, job) if items is not None else None
-    verdict = verify_items(items, job) if items is not None else "FAIL (no tool call returned)"
-    if verdict.startswith("FAIL"):
-        out["first_attempt"] = {"verdict": verdict, "items": items}
-        feedback = (prompt + "\n\n## YOUR PREVIOUS ANSWER WAS REJECTED\n" + f"Reason: {verdict}\n"
+    kept, failed = verify_items(items, job) if items is not None else ([], {"_batch": "FAIL (no tool call returned)"})
+    if any(not k.startswith("#") for k in failed):
+        out["first_attempt"] = {"items": items, "failed": failed}
+        done = {k["based_on_chunk_id"] for k in kept}
+        todo = [g["chunk_id"] for g in job["signals"] if g["chunk_id"] not in done]
+        feedback = (prompt + "\n\n## SOME ITEMS WERE REJECTED\n"
+                    + "".join(f"- {k}: {v}\n" for k, v in failed.items())
                     + f"Your items: {json.dumps(items, ensure_ascii=False)}\n"
-                    + "Answer again and fix exactly that. Follow every rule in the INSTRUCTION.")
-        items = _call(feedback, tool)
-        items = attach_priority(items, job) if items is not None else None
-        verdict = verify_items(items, job) if items is not None else "FAIL (no tool call returned)"
+                    + f"Kept already: {sorted(done) or 'none'}. Write items again ONLY for: {todo}. "
+                    + "Fix exactly what was rejected. Follow every rule in the INSTRUCTION.")
+        retry = _call(feedback, tool)
+        retry = attach_priority(retry, job) if retry is not None else None
+        retry = [r for r in retry or [] if r.get("based_on_chunk_id") not in done]
+        kept2, failed2 = verify_items(retry, job) if retry else ([], {})
+        kept += kept2
+        # a failure stands only if the signal is still missing after the retry
+        have = {k["based_on_chunk_id"] for k in kept}
+        failed = {k: v for k, v in {**failed, **failed2}.items() if k not in have and not k.startswith("#")}
+        if not kept and not failed:
+            failed = {"_batch": "FAIL (no usable items after retry)"}
         out.update(llm_calls=2, retried=True)
-    out["verdict"] = verdict
-    out["items"] = items if verdict == "PASS" else []
+    out["items"] = kept
+    out["failed"] = {k: v for k, v in failed.items() if not k.startswith("#")}
+    out["verdict"] = _verdict(kept, out["failed"], job)
     return out
 
 
@@ -501,7 +531,9 @@ def item_rows(job: dict) -> list[dict]:
     for g in job["signals"]:
         if g["chunk_id"] in drafted:
             continue
-        note = ("items failed the verifier twice - dropped, not shipped" if job.get("verdict", "").startswith("FAIL")
+        f = job.get("failed") or {}
+        why = f.get(g["chunk_id"]) or f.get("_batch")
+        note = (f"failed the verifier twice - dropped, not shipped: {why}" if why
                 else "model wrote no item for this signal")
         out.append({c: "" for c in CSV_COLUMNS} | {"Keyword": job["keyword"], "Status": "no action",
                                                    "Priority": g["priority"], "Based on": g["heading"],

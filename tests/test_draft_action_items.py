@@ -120,21 +120,23 @@ def item(cid, **kw):
             "based_on_chunk_id": cid, "cited_fact": quote, **kw}
 c1, c2 = rc[G1]["chunk_id"], rc[G2]["chunk_id"]
 good_items = dai.attach_priority([item(c1), item(c2, task="Add the element the cited pages have")], ja)
-check("verifier PASS on honest items", dai.verify_items(good_items, ja) == "PASS")
-def vf(items): return dai.verify_items(dai.attach_priority(items, ja), ja)
-check("FAIL: where is a URL", vf([item(c1, where=OWN)]).startswith("FAIL"))
-check("FAIL: quote not real", "Explanation" in vf([item(c1, cited_fact="Pages win when they are good and short.")]))
+def vi(it): return dai.verify_item(dai.attach_priority([it], ja)[0], ja)
+check("verifier PASS on honest items", dai.verify_items(good_items, ja) == (good_items, {}))
+check("FAIL: where is a URL", vi(item(c1, where=OWN)).startswith("FAIL"))
+check("FAIL: quote not real", "Explanation" in vi(item(c1, cited_fact="Pages win when they are good and short.")))
 title_q = rc[G1]["heading"].split(". ", 1)[1]
-check("FAIL: quote taken from the reason title line", vf([item(c1, cited_fact=title_q)]).startswith("FAIL"))
+check("FAIL: quote taken from the reason title line", vi(item(c1, cited_fact=title_q)).startswith("FAIL"))
 short_q = " ".join(item(c1)["cited_fact"].split()[:3])
-check("FAIL: quote under 5 words", "shorter" in vf([item(c1, cited_fact=short_q)]) or "Explanation" in vf([item(c1, cited_fact=short_q)]))
-check("FAIL: rule id named", "rule id" in vf([item(c1, why="R009 says so. Fix it.")]))
-check("FAIL: invented number", "number" in vf([item(c1, why="Add 8317 FAQs. It has 9431.")]))
-check("FAIL: two items for one signal", "same signal" in vf([item(c1), item(c1, task="Other")]))
-check("FAIL: more than 3 items", "max" in vf([item(c1)] * 4))
-check("FAIL: no items", vf([]).startswith("FAIL"))
-check("FAIL: priority not the code's", "priority" in dai.verify_items([{**good_items[0], "priority": "P3"}], ja))
-check("site-wide allowed", vf([item(c1, where=dai.SITE_WIDE)]) == "PASS")
+check("short real quote (3 words) from Explanation line -> PASS (no minimum)", vi(item(c1, cited_fact=short_q)) == "PASS")
+check("FAIL: rule id named", "rule id" in vi(item(c1, why="R009 says so. Fix it.")))
+check("FAIL: invented number", "number" in vi(item(c1, why="Add 8317 FAQs. It has 9431.")))
+check("FAIL: priority not the code's", "priority" in dai.verify_item({**good_items[0], "priority": "P3"}, ja))
+check("site-wide allowed", vi(item(c1, where=dai.SITE_WIDE)) == "PASS")
+kept, failed = dai.verify_items(dai.attach_priority([item(c1), item(c2, why="It has 8317 tables. Add them.")], ja), ja)
+check("per item: good item kept, bad item failed alone", [k["based_on_chunk_id"] for k in kept] == [c1] and c2 in failed)
+kept, failed = dai.verify_items(dai.attach_priority([item(c1), item(c1, task="Other")], ja), ja)
+check("second item for same signal dropped, first kept", len(kept) == 1 and "#2" in failed)
+check("no items -> batch failure", "_batch" in dai.verify_items([], ja)[1])
 
 # --- LLM step with mocked client
 calls = []
@@ -143,31 +145,37 @@ def client(answers):
         calls.append(kw); a = answers[min(len(calls) - 1, len(answers) - 1)]
         return SimpleNamespace(content=[SimpleNamespace(type="tool_use", input={"items": a})], stop_reason="tool_use")
     return lambda: SimpleNamespace(messages=SimpleNamespace(create=create))
-ok = [item(c1)]; bad_num = [item(c1, why="Competitors have 8317 sections.")]
-dai.check_citations._get_anthropic_client = client([ok])
+both = [item(c1), item(c2)]; bad2 = [item(c1), item(c2, why="It has 8317 tables.")]
+dai.check_citations._get_anthropic_client = client([both])
 o = dai.draft_items(ja, dai.load_examples())
 check("honest -> PASS, 1 call, no retry", o["verdict"] == "PASS" and len(calls) == 1 and not o["retried"])
 props = calls[0]["tools"][0]["input_schema"]["properties"]["items"]["items"]["properties"]
 check("tool enums: signal chunk ids; where = keyword target or site-wide",
       set(props["based_on_chunk_id"]["enum"]) == {c1, c2} and set(props["where"]["enum"]) == {W, dai.SITE_WIDE})
 check("tool caps items at 3", calls[0]["tools"][0]["input_schema"]["properties"]["items"]["maxItems"] == 3)
-calls.clear(); dai.check_citations._get_anthropic_client = client([bad_num, ok])
+calls.clear(); dai.check_citations._get_anthropic_client = client([bad2, [item(c2)]])
 o = dai.draft_items(ja, dai.load_examples())
-check("bad then good -> PASS after 1 retry (2 calls)", o["verdict"] == "PASS" and o["retried"] and len(calls) == 2)
-check("retry prompt names the failure", "REJECTED" in calls[1]["messages"][0]["content"])
-calls.clear(); dai.check_citations._get_anthropic_client = client([bad_num])
+check("one bad item -> retry only that signal -> both kept (2 calls)", o["verdict"] == "PASS" and len(o["items"]) == 2 and len(calls) == 2)
+check("retry prompt names the failure and the signal to redo", "REJECTED" in calls[1]["messages"][0]["content"] and c2 in calls[1]["messages"][0]["content"])
+calls.clear(); dai.check_citations._get_anthropic_client = client([bad2, bad2])
 o = dai.draft_items(ja, dai.load_examples())
-check("bad twice -> FAIL, items dropped, max 2 calls", o["verdict"].startswith("FAIL") and o["items"] == [] and len(calls) == 2)
+check("bad twice -> good item KEPT, bad one dropped (PARTIAL), max 2 calls",
+      o["verdict"].startswith("PARTIAL") and [i["based_on_chunk_id"] for i in o["items"]] == [c1] and c2 in o["failed"] and len(calls) == 2)
+check("retry cannot replace an already-kept item", sum(i["based_on_chunk_id"] == c1 for i in o["items"]) == 1)
+calls.clear(); dai.check_citations._get_anthropic_client = client([[item(c2, why="8317.")]])
+o = dai.draft_items(ja, dai.load_examples())
+check("all bad twice -> FAIL, no items", o["verdict"].startswith("FAIL") and o["items"] == [] and len(calls) == 2)
 
 # --- output
-ja.update({"verdict": "PASS", "items": [good_items[0]], "retried": False, "llm_calls": 1, "first_attempt": None})
+ja.update({"verdict": "PARTIAL (1 kept, 1 failed)", "items": [good_items[0]], "failed": {c2: "FAIL (number(s) ['8317'] not in the input)"},
+           "retried": True, "llm_calls": 2, "first_attempt": None})
 d = dai.save("2026-12-18", jobs, na)
 rows = list(csv.DictReader((d / "action_items.csv").open(encoding="utf-8")))
 check("CSV columns", list(rows[0].keys()) == dai.CSV_COLUMNS)
 check("action row first, P1, with Based on + backing pages", rows[0]["Status"] == "action" and rows[0]["Priority"] == "P1"
       and rows[0]["Based on"] and A in rows[0]["Source URLs"] and C in rows[0]["Source URLs"])
 check("one action row per signal (no duplicates per page)", sum(r["Status"] == "action" for r in rows) == 1)
-check("signal with no item shown, not hidden", any(r["Status"] == "no action" and r["Based on"] for r in rows))
+check("failed signal shown with its failure reason, not hidden", any(r["Status"] == "no action" and r["Based on"] and "8317" in r["Notes"] for r in rows))
 check("every no-action row has a reason", all(r["Notes"] for r in rows if r["Status"] == "no action"))
 
 print(f"\n{fails} failed"); sys.exit(1 if fails else 0)

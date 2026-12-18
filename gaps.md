@@ -106,18 +106,24 @@ a record of what used to be broken.
 v2 2026-12-18 (branch `phase4-action-items`). No CursorClip input: items come
 only from what the cited competitor pages do, merged per keyword + reason,
 priority by distinct cited pages (3+ P1, 2 P2, 1 P3), one Haiku call per
-keyword per batch of up to 3 signals, rule-based verifier, one retry.
-Offline test only; v2 not yet run on real data.
+keyword per batch of up to 3 signals, rule-based verifier checked per item, one retry for the failed items only.
 
 - **v1 real run (Dec 18, gap-based) findings, fixed in v2:** (a) the same item
   repeated once per competitor page (puppydog x6, free-videoconverter x2) ->
   now one item per keyword + reason, listing every backing page; (b) "Based
   on" quotes were the reason's title line -> quote must now come from the
-  Explanation line, at least 5 words; (c) Vmaker's bare sign-up page added a
+  Explanation line; (c) Vmaker's bare sign-up page added a
   weak R009 item -> thin-page rule (below); (d) keywords with no own page
   (video bitrate calculator) or where CursorClip already passed got "no
   action" although CursorClip still isn't cited -> own page removed from
   phase 4. (2026-12-18)
+- **v2 first real run (Dec 18): 4 of 9 batches failed** on a 5-word minimum
+  quote that Claude added (not asked for). R044's Explanation line is short
+  phrases ("commercial favors listicles (40.86%)"), so good quotes failed.
+  One failing item also dropped the whole batch, a side effect of batching 3
+  reasons per call. Fixed: minimum removed (the Explanation-only rule already
+  blocks title quotes); verifier is per item, the retry only redoes failed
+  signals, and good items in the batch are kept. (2026-12-18)
 - **Thin-page rule is Claude's default, not Tj's call yet.** A page with fewer
   than 3 H2 sections (with a paragraph under them) can't count as passing a
   section-based check (R009, R012, R023, R025, R026, R031, R036 - found from
