@@ -37,11 +37,21 @@ a record of what used to be broken.
   crawl, PageSpeed/CrUX, query text. They must return "unknown", never a
   guess. About 36 need only the raw HTML (not yet mapped one by one to
   `fetch_structure.py` fields). (2026-12-17)
-- **`draft_reasoning.py` still picks reasons by embedding top-K.** The agreed
-  design is to run every reason's Check on page against each fetched page
-  (step 5), then have the LLM write 2-3 plain lines from the checks that fired
-  (step 6). Until then, retrieval still works but is not the design. Re-run
-  `embed_corpus.py` on the Mac first. (2026-12-17)
+- **Step 5 (`checks_v1.py`, `run_checks.py`): 39 of 60 rule/mixed checks have code; 21 are
+  "unknown"** because the data is not fetched (robots.txt, llms.txt, response
+  headers, rendered DOM, site crawl, PageSpeed). Of the 39, R014 and R017 always
+  return unknown (footer / Organization name and per-sentence links are not
+  extracted), and R006 is unknown on product pages (Offer prices not extracted).
+  R019 (YMYL) and R055 (category page) return n/a: there is no detector for either.
+  (2026-12-17)
+- **Step 5 thresholds that are Claude's choice, not the catalogue's:** R069/R082
+  pass at 100+ words of raw main text; R009 passes when more than half of H2s
+  open with 40 words or fewer; R012 uses literal word overlap with the query,
+  ignoring generic words (best, alternative, top...); R032 page types come from
+  URL and H1 patterns. Tj has not reviewed these. (2026-12-17)
+- **Contrast ranking only counts reasons whose catalogue Direction starts with
+  "helps".** Free-text directions such as "mild help (accessibility/agent)" (R080)
+  are skipped as causes, as are "conflicting" and "no effect". (2026-12-17)
 - **Some reason texts say "above" or "below"** (about 48), which dangle once
   each reason is its own chunk. Left as written in the catalogue. (2026-12-17)
 - **Embedding precision within a topic bucket is rough.** `all-MiniLM-L6-v2`
@@ -90,8 +100,36 @@ a record of what used to be broken.
   a JS/login wall. Unknown whether it holds anything not already covered in
   source-of-truth. (2026-12-10 day log, still open)
 
+- **Bucket classification (article/discussion/backlink) silently broke for the
+  v3 catalogue.** `classify_citation.classify()` reads a leading "1."/"2."/"3."
+  off a chunk's heading to vote on its bucket - `source-of-truth/v3.md`'s
+  headings are "R001.", "R002." etc, so that vote has returned "unknown" for
+  every row since the Dec 17 SOT replacement, except the direct Reddit/YouTube
+  source-type shortcut (matches what the Dec 15/17 review sheet's Bucket
+  column already shows). `draft_reasoning.py`'s new `resolve_bucket()`
+  (step 6) works around this with the same direct shortcut plus a default of
+  "article" (v3 has no backlink-pillar reasons at all - see the entry above on
+  off-page causes). Not reviewed by Tj yet; flagging rather than silently
+  patching `classify_citation.py` itself. (2026-12-18)
+- **`data/checks/` now holds two unrelated file shapes.** `check_citations.py`
+  (phase 2) writes `prompt<N>_<date>.json`; `run_checks.py` (step 5) writes
+  `<sha256-of-url>.json` in the same directory. No actual filename collision
+  (different naming schemes) and `draft_reasoning.py`'s row-listing glob
+  already skips the url-hash files harmlessly (no `keyword` key), but worth a
+  rename later if it gets confusing. (2026-12-18)
+
 ## Resolved
 
+- ~~`draft_reasoning.py` picked reasons by embedding top-K similarity search~~
+  — step 6: replaced with a deterministic pick from step 5's own check
+  results - only reasons whose "Check on page" actually PASSED on the cited
+  page, ranked the same way `run_checks.py`'s `contrast()` ranks cause
+  candidates (usable-as-cause first, then confidence), top 2-3 sent to the
+  LLM, every passing reason logged in the saved record. `corpus_index.json` /
+  `embed_corpus.py` / `SentenceTransformer` are no longer needed anywhere in
+  this file. `verify()` (step 7) is unchanged - cited_fact is still checked as
+  a real substring of the reason's text, pulled from `data/corpus_chunks.json`
+  by chunk_id, same as before. (2026-12-18)
 - ~~Theory A1 (self-contained claim unit) had no direct AEO-study confirmation~~ (and X2, which inherited it) — moot: the Theory-based source of truth was replaced by the 84-reason catalogue (`source-of-truth/v3.md`) on 2026-12-17, so A1 and X2 no longer exist. The same caution (an inferred mechanism standing in for a tested one) now lives in each reason's own Confidence and Evidence lines.
 - ~~`task_text()` never reads Why, outputs the same bucket-label line
   regardless of keyword/competitor~~ — fixed by `draft_task()`, which drafts
