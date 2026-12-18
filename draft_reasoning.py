@@ -1,100 +1,151 @@
 """
 Phase 3, stage 3.4: draft the reasoning for why a citation happened.
 
-Step 6 of the 9-step plan: the LLM writes 2-3 plain lines from the checks
-that fired. Step 7: the verifier (verify() below) is unchanged.
+This is the first stage in the chain that actually calls an LLM (Claude)
+to write something, rather than just doing arithmetic. Everything before
+this (3.1-3.3) only prepared material; this stage uses it.
 
-How one citation row is handled:
-  1. Row facts (competitor, keyword, source type, source URL) come from
-     your real Phase 2 check files, data/checks/prompt<N>_<date>.json.
-     Only the newest file per prompt is used, or the one you name with
-     --date, so an old day's rows never mix into today's run.
-  2. Rows that cannot be explained by the catalogue are answered
-     "I don't know" in code, with no LLM call (saves credits, and the
-     model can't invent a reason when there is nothing to ground it in):
-       - no source URL
-       - a google.com redirect link (the real page is unknown)
-       - discussion sources (Reddit, YouTube): the 84-reason catalogue
-         covers on-page and technical reasons only, and running its
-         checks on youtube.com's own HTML would "explain" a video with
-         YouTube's canonical tag
-       - the page could not be fetched
-       - no reason that is usable as a cause passed on the page
-  3. Otherwise: fetch the page structure once (fetch_structure.py, step 4,
-     cached in data/structure/), re-run all 84 checks on it in code
-     (checks_v1.py, step 5 - cheap, no network, and always with THIS
-     row's keyword, since R012/R022/R044 depend on the query), keep the
-     reasons that PASSED and are usable as a cause (run_checks.
-     is_usable_cause: "Cause candidate" label AND Direction "helps" - the
-     same rule step 5's contrast() uses), rank by Confidence, and send the
-     top MAX_REASONS_IN_PROMPT to the LLM. Every passing reason, cause or
-     not, is logged in the saved record.
-  4. The page text the LLM reads is the same structure the checks ran on
-     (structure["text"]), so the model and the checks see one page, not
-     two separate fetches.
-  5. The LLM is forced into a tool call. cited_chunk_id and used_chunk_ids
-     are restricted (JSON-schema enum) to the reason chunks actually shown,
-     so the model can no longer drop the "source-of-truth-v3::" prefix.
-     The rubric WHY bar is shown as the writing instruction but is NOT in
-     the allowed ids: per locked.md the rubric is never citeable.
-  6. verify() checks cited_fact is a real substring of the cited reason's
-     text (unchanged since v2). Soft NOTEs (never FAILs) flag a rule id
-     named in my_read, more than 3 lines, or a platform the row's own
-     source doesn't mention.
+What goes into one call, for one real citation row:
+  1. The row's own facts: competitor, source URL, source type, keyword
+     - pulled from your real Phase 2 check files (data/checks/*.json),
+       not made up.
+  2. The real fetched page content for that URL (fetch_page.py, cached).
+  3. The top-5 retrieved rubric/source-of-truth chunks (3.2's work),
+     full text, not just headings.
+  4. Rubric-v1's style section (section 4) - always included regardless
+     of similarity ranking, since it governs HOW every answer should be
+     written, not just this one's topic.
+  5. The classified bucket - article/discussion/backlink (3.3's work).
 
-Saved to data/reasoning/<keyword>/<competitor>__<source_type>.json.
---all skips a row only if its saved record was made by this same
-pipeline for the same URL; records from the old embedding version
-(Dec 15/17) are re-run automatically.
+v2 change (2026-12-11): the first version asked Claude for one free-text
+"reasoning" paragraph and only verified that it referenced a real
+chunk_id. That's too weak - a model can reference a real chunk and still
+make a claim that chunk doesn't actually say, and the verifier would
+never catch it, because "cited a real chunk_id" and "the claim is true
+of that chunk" are different things.
 
-Needs: data/corpus_chunks.json (chunk_corpus.py), source-of-truth/
-labels-v1.json, ANTHROPIC_API_KEY in .env. No embeddings, no
-corpus_index.json, no sentence-transformers.
+So the output is now split into two fields, and the verifier checks a
+different, stronger thing:
+  - cited_fact: a literal quote, copied verbatim from one specific
+    chunk. Checked in code: this string must actually appear (after
+    whitespace/punctuation normalization) inside that chunk's real text.
+    If it doesn't, the call FAILS - this is what catches a claim that
+    sounds sourced but isn't.
+  - my_read: the interpretation built on top of the quote. Allowed to
+    go beyond the quote, but not checked against it, since judging an
+    interpretation isn't something code can verify - that's still
+    yours to read and judge, which is the point of the "I don't know"
+    fallback below and the exit-gate rule (3.7) that you score this,
+    not the agent.
+
+One more thing this version adds, as a NOTE rather than a FAIL: if the
+reasoning names a specific platform (reddit, youtube, a forum, etc.)
+that this row's own source_type/source_url don't mention, that's
+flagged for you to look at - it can be a genuine mismatch, or it can be
+an earlier/different AI Overview snapshot of the same competitor+keyword.
+Code can't tell which; you can.
+
+v3 change (2026-12-11, same day): dropped rubric-v1 from retrieval
+entirely for now. It's basic/incomplete, and a real run showed it can
+describe an older snapshot that conflicts with the row's own real data
+(see the NOTE above) - confusing when it's the only source, mixed in
+with the much more thorough source-of-truth-v1. So for now, cited_fact
+can only come from source-of-truth-v1. Rubric-v1 stays in the corpus
+file and comes back later once it's built out, to govern judgment -
+this is a retrieval-time filter, not a deletion.
+
+v4 change (2026-12-15): rubric-v1.md was rewritten (Part 2 - WHY/TASK
+judgment bars, built from Tj's real PASS/FAIL examples) - the v3
+exclusion was about the OLD rubric's quality, not a standing rule
+against rubric-v1 generally. Re-enabled, but narrowly: only the WHY
+bar section (rubric-v1::why-bar) comes back in, as the always-included
+style_chunk (same mechanism as before - governs HOW grounded/cited_fact/
+my_read should be judged, never itself eligible to be cited_chunk_id).
+source-of-truth-v1 stays the only file in the ranked/citeable pool.
+TASK bar isn't relevant here - that's phase 3's (draft_action_items.py)
+job, not phase 2's.
+
+Claude is forced (via a tool call, not free text) to answer with:
+  - grounded: true/false - did the retrieved material actually explain
+    this citation, or not?
+  - cited_fact / cited_chunk_id: the literal quote and which chunk it's
+    from. Empty if grounded is false.
+  - my_read: the interpretation. If grounded is false, this MUST be
+    "I don't know" - never a free-floating claim.
+  - used_chunk_ids: every chunk the reasoning (quote + read together)
+    actually draws from - may be more than just cited_chunk_id.
+
+Needs: data/corpus_index.json (embed_corpus.py), ANTHROPIC_API_KEY in
+.env (same as check_citations.py), and ideally a real data/checks/*.json
+file to pull a real row from (falls back to a stand-in row, flagged
+clearly, if none is found).
+
+Every run (single-row or --all) now also SAVES its result to
+data/reasoning/<keyword-slug>/<competitor-slug>__<source_type>.json -
+this is stage 3.5's phase-3 input: it needs every citation's reasoning
+for a keyword, not just whichever one you happened to test last.
+Saving is idempotent, same rule as fetch_page.py's cache: a second run
+of the same row overwrites its own file, never duplicates it.
 
 Usage:
-  python3 draft_reasoning.py --list [--date 2026-12-18]
-  python3 draft_reasoning.py "<competitor>" "<keyword>" [--date ...] [--refresh]
-  python3 draft_reasoning.py --all [--date ...] [--refresh]
-      --refresh re-fetches pages AND re-runs rows that already have a
-      saved record.
+  python3 draft_reasoning.py --list
+      Lists every (competitor, keyword, source_type) found in your real
+      data/checks/*.json files, so you can pick one to test.
+
+  python3 draft_reasoning.py
+      Runs the original hardcoded example (OBS Studio / best screen
+      recorder for mac) - a vendor_blog self-citation that source-of-
+      truth-v1 doesn't explain, so this one always comes back ungrounded.
+      Good for testing the "I don't know" path, not for judging the
+      reasoning's format/readability.
+
+  python3 draft_reasoning.py "<competitor>" "<keyword>"
+      Runs a specific real row instead - e.g. one that was cited via a
+      Reddit thread, YouTube video or review platform, where source-of-
+      truth-v1 actually has material to ground an answer in.
+
+  python3 draft_reasoning.py --all
+      Runs every real (competitor, keyword) row found in data/checks/ -
+      skipping any whose data/reasoning/ file already exists, same
+      skip-if-cached rule as fetch_page.py - and prints one short line
+      per row instead of the full prompt dump. This is what actually
+      builds up enough phase-3 data for stage 3.5 (action items) to read
+      across a whole keyword, instead of one hand-picked row at a time.
+      Add --refresh to re-run rows that already have a saved file too.
 """
 
-import argparse
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
 
-import check_citations  # load_env() and the Anthropic client, same .env convention
-import checks_v1
-import run_checks  # load_labels(), load_structure(), save(), is_usable_cause()
-from classify_citation import DIRECT_BUCKET_BY_SOURCE_TYPE
-from fetch_structure import run_one as fetch_structure_now
+from classify_citation import bucket_for_chunk, classify, cosine_similarity
+from fetch_page import fetch_page_cached
+import check_citations  # reuse load_env() and its .env-loading convention
 
 BASE_DIR = Path(__file__).parent
-CHUNKS_FILE = BASE_DIR / "data" / "corpus_chunks.json"
-CHECKS_DIR = BASE_DIR / "data" / "checks"  # phase 2 writes prompt<N>_<date>.json here; run_checks.py writes <url-hash>.json
+INDEX_FILE = BASE_DIR / "data" / "corpus_index.json"
+CHECKS_DIR = BASE_DIR / "data" / "checks"
 REASONING_DIR = BASE_DIR / "data" / "reasoning"
 ENV_FILE = BASE_DIR / ".env"
 
-PIPELINE = "step6-checks-v1"  # stamped on every saved record; --all re-runs records from any other pipeline
-STYLE_CHUNK_ID_SUBSTRING = "why-bar"  # rubric-v1::why-bar: shown as instruction, never citeable (locked.md)
-PAGE_WORD_LIMIT = 600
-VALUE_CHAR_LIMIT = 200
-MAX_REASONS_IN_PROMPT = 3  # "all are logged, only the top 2-3 go into the written reason"
-DRAFT_MODEL = os.environ.get("REASONING_MODEL", "claude-haiku-5-5")
-CONF_RANK = {"High": 0, "Medium-High": 1, "Medium": 2, "Low-Medium": 3, "Low": 4}
-CHECK_FILE_RE = re.compile(r"^prompt(\d+)_(\d{4}-\d{2}-\d{2})\.json$")
-RULE_ID_RE = re.compile(r"\bR\d{3}\b")
-IDK = "I don't know"
+TOP_K = 8  # was 5 - a real run showed the right chunk (1.4) missed top-5 by one slot (0.203 vs 0.213 cutoff)
+STYLE_CHUNK_ID_SUBSTRING = "why-bar"  # rubric-v1::why-bar (new Part 2 rubric, 2026-12-15) - see v4 note above
+SOURCE_OF_TRUTH_FILE = "source-of-truth/v3.md"  # retrieval/citation source; rubric-v1 is injected separately (style_chunk), never ranked/cited
+FETCHED_PAGE_WORD_LIMIT = 600
+DRAFT_MODEL = os.environ.get("REASONING_MODEL", "claude-sonnet-5")
 
+# Platform names worth flagging if they show up in the reasoning but not
+# in the row's own source_type/source_url. Not an exhaustive list - just
+# the ones that show up in the corpus.
 PLATFORM_TERMS = [
     "reddit", "youtube", "quora", "microsoft community",
     "stack exchange", "stackexchange", "forum", "discord", "tiktok",
 ]
 
+# Same running example as 3.2/3.3 - looked up for real in data/checks/*.json
+# below; this is only the fallback if no real check file is found.
 FALLBACK_ROW = {
     "competitor": "OBS Studio",
     "source_url": None,
@@ -102,31 +153,109 @@ FALLBACK_ROW = {
     "keyword": "best screen recorder for mac",
 }
 
+REASONING_TOOL = {
+    "name": "draft_reasoning",
+    "description": (
+        "Write the reasoning for why this citation happened, grounded only in "
+        "the retrieved source-of-truth material you were given below. Never "
+        "invent a reason that isn't traceable to it. If the reference material "
+        "describes a different historical example of this same "
+        "competitor+keyword than the source_type/source_url given above, say "
+        "so in my_read rather than silently merging the two. Keep the whole "
+        "answer tight and readable - this is read by a person checking it "
+        "makes sense, not a report."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "grounded": {
+                "type": "boolean",
+                "description": (
+                    "true only if the retrieved material actually explains this "
+                    "citation. false if nothing given to you genuinely accounts "
+                    "for it - in that case cited_fact/cited_chunk_id must be "
+                    "empty strings and my_read must be exactly \"I don't know\"."
+                ),
+            },
+            "cited_fact": {
+                "type": "string",
+                "description": (
+                    "A short quote (a sentence or two), copied EXACTLY as written "
+                    "from ONE of the retrieved source-of-truth-v1 chunks below - "
+                    "not paraphrased, not reworded. This is the one piece of "
+                    "evidence your reasoning rests on. Empty string if grounded "
+                    "is false."
+                ),
+            },
+            "cited_chunk_id": {
+                "type": "string",
+                "description": (
+                    "The chunk_id that cited_fact was copied from. Empty string "
+                    "if grounded is false."
+                ),
+            },
+            "my_read": {
+                "type": "string",
+                "description": (
+                    "Your interpretation, in 2-4 short sentences, plain language, "
+                    "no filler. Lead with the actual insight/claim, not a restated "
+                    "fact. Explicitly connect three things: what the fetched page "
+                    "itself actually is/shows, what cited_fact says, and your own "
+                    "read tying them to this specific citation. If grounded is "
+                    "false, this must be exactly: I don't know"
+                ),
+            },
+            "used_chunk_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Every chunk_id your cited_fact and my_read together actually "
+                    "draw from (usually includes cited_chunk_id plus any others "
+                    "my_read leans on). Must be non-empty if grounded is true. "
+                    "Empty if grounded is false."
+                ),
+            },
+        },
+        "required": ["grounded", "cited_fact", "cited_chunk_id", "my_read", "used_chunk_ids"],
+    },
+}
 
-# ------------------------------------------------------------------ rows
 
-def check_files(date: str | None = None) -> list[Path]:
-    """Phase 2 check files to read: for each prompt, the file for `date`
-    if given, else the newest one. Ignores run_checks.py's url-hash files
-    that share the folder."""
+def find_citation_row(keyword: str, competitor_name: str):
+    """Look up a real citation row from your own Phase 2 check files.
+    Returns None if no matching file/competitor is found (data/checks/
+    is gitignored, so it only exists on your Mac, not in a fresh clone)."""
     if not CHECKS_DIR.exists():
-        return []
-    by_prompt: dict[str, list[tuple[str, Path]]] = {}
-    for p in CHECKS_DIR.glob("prompt*_*.json"):
-        m = CHECK_FILE_RE.match(p.name)
-        if m:
-            by_prompt.setdefault(m.group(1), []).append((m.group(2), p))
-    picked = []
-    for _, files in sorted(by_prompt.items(), key=lambda kv: int(kv[0])):
-        if date:
-            picked += [p for d, p in files if d == date]
-        else:
-            picked.append(max(files)[1])
-    return picked
+        return None
+    for path in sorted(CHECKS_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if data.get("keyword") != keyword:
+            continue
+        candidates = (data.get("competitors") or []) + (data.get("known_competitors_named") or [])
+        for c in candidates:
+            if (c.get("name") or "").strip().lower() == competitor_name.strip().lower():
+                return {
+                    "competitor": c["name"],
+                    "source_url": c.get("source_url"),
+                    "source_type": c.get("source_type"),
+                    "keyword": keyword,
+                    "recurring": c.get("recurring"),
+                    "_found_in_file": path.name,
+                }
+    return None
 
 
-def iter_all_rows(date: str | None = None):
-    for path in check_files(date):
+def iter_all_rows():
+    """Yield one row dict (same shape find_citation_row returns) for
+    every (competitor, keyword) this script can pick up from
+    data/checks/*.json. Shared by --list (prints them) and --all (runs
+    them) so there's one place that knows how to read a check file."""
+    if not CHECKS_DIR.exists():
+        return
+    for path in sorted(CHECKS_DIR.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -134,10 +263,11 @@ def iter_all_rows(date: str | None = None):
         keyword = data.get("keyword")
         candidates = (data.get("competitors") or []) + (data.get("known_competitors_named") or [])
         for c in candidates:
-            if not c.get("name"):
+            name = c.get("name")
+            if not name:
                 continue
             yield {
-                "competitor": c["name"],
+                "competitor": name,
                 "source_url": c.get("source_url"),
                 "source_type": c.get("source_type"),
                 "keyword": keyword,
@@ -146,228 +276,162 @@ def iter_all_rows(date: str | None = None):
             }
 
 
-def find_citation_row(keyword: str, competitor: str, date: str | None = None):
-    for row in iter_all_rows(date):
-        if row["keyword"] == keyword and row["competitor"].strip().lower() == competitor.strip().lower():
-            return row
-    return None
-
-
-def list_all_rows(date: str | None = None) -> None:
-    files = check_files(date)
-    if not files:
-        print(f"No phase 2 check files found in {CHECKS_DIR}" + (f" for {date}" if date else "") + ".")
+def list_all_rows():
+    """Print every (competitor, keyword, source_type) this script could
+    pick up from data/checks/*.json, so you can choose a row to test
+    instead of always re-testing the hardcoded default. Run:
+      python3 draft_reasoning.py --list"""
+    if not CHECKS_DIR.exists():
+        print(f"No {CHECKS_DIR} folder found - nothing to list (it's gitignored, only exists on your Mac).")
         return
-    print("Reading: " + ", ".join(p.name for p in files))
-    for row in iter_all_rows(date):
-        print(f"  keyword={row['keyword']!r:40s} competitor={row['competitor']!r:28s} "
-              f"source_type={row['source_type']!r:22s} url={'yes' if row['source_url'] else 'none'}")
+    for row in iter_all_rows():
+        print(
+            f"  {row['_found_in_file']:30s}  keyword={row['keyword']!r:45s}  "
+            f"competitor={row['competitor']!r:25s}  source_type={row['source_type']!r}"
+        )
 
-
-# ------------------------------------------------------------------ cache
 
 def _slug(text: str) -> str:
+    """Filesystem-safe slug for a cache filename - lowercase, spaces and
+    anything non alnum/dash/underscore collapsed to a single '-'."""
     text = (text or "unknown").strip().lower()
-    return re.sub(r"[^a-z0-9]+", "-", text).strip("-") or "unknown"
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    return text.strip("-") or "unknown"
 
 
 def reasoning_cache_path(row: dict) -> Path:
-    return REASONING_DIR / _slug(row["keyword"]) / f"{_slug(row['competitor'])}__{_slug(row.get('source_type'))}.json"
+    keyword_dir = REASONING_DIR / _slug(row["keyword"])
+    filename = f"{_slug(row['competitor'])}__{_slug(row.get('source_type'))}.json"
+    return keyword_dir / filename
 
 
-def is_current(row: dict) -> bool:
-    """Saved record exists, was made by this pipeline, for this same URL."""
-    p = reasoning_cache_path(row)
-    if not p.exists():
-        return False
-    try:
-        rec = json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return False
-    return rec.get("pipeline") == PIPELINE and rec.get("source_url") == row.get("source_url")
-
-
-def save_reasoning(row: dict, out: dict) -> Path:
+def save_reasoning(row: dict, bucket: str, page: dict | None, result: dict, verdict: str) -> Path:
+    """Persist one row's full phase-3 output - this is what stage 3.5
+    (action items) reads later, across every citation for a keyword, not
+    just whichever single row you happened to test. Idempotent: re-running
+    the same row overwrites its own file, same rule as fetch_page.py's
+    cache."""
     path = reasoning_cache_path(row)
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {
-        "pipeline": PIPELINE,
-        "model": DRAFT_MODEL if out["llm_called"] else None,
         "competitor": row["competitor"],
         "keyword": row["keyword"],
         "source_type": row.get("source_type"),
         "source_url": row.get("source_url"),
-        "check_file": row.get("_found_in_file"),
-        "bucket": out["bucket"],
-        "page_fetch_ok": out["page_ok"],
-        "page_fetch_error": out["page_error"],
-        "llm_called": out["llm_called"],
-        "skip_reason": out["skip_reason"],
-        "verdict": out["verdict"],
-        "notes": out["notes"],
-        "result": out["result"],
-        "all_passed_reasons": [
-            {"id": r["id"], "reason": r["reason"], "confidence": r["confidence"],
-             "usable_as_cause": r["usable_as_cause"], "sent_to_llm": r["sent_to_llm"]}
-            for r in out["passed"]
-        ],
+        "bucket": bucket,
+        "page_fetch_ok": bool(page and page.get("ok")),
+        "page_fetch_error": None if (page and page.get("ok")) else (page or {}).get("error"),
+        "verdict": verdict,
+        "result": result,
     }
     path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
 
 
-# ------------------------------------------------------------------ corpus
-
-def load_chunks() -> dict:
-    """chunk_id -> chunk, from chunk_corpus.py's output (no embeddings needed)."""
-    if not CHUNKS_FILE.exists():
-        raise SystemExit(f"Missing {CHUNKS_FILE}. Run chunk_corpus.py first.")
-    return {c["chunk_id"]: c for c in json.loads(CHUNKS_FILE.read_text(encoding="utf-8"))}
+def row_to_query_sentence(row: dict) -> str:
+    source_label = (row.get("source_type") or "unknown").replace("_", " ")
+    return f"{row['competitor']}, cited via {source_label}, for the keyword {row['keyword']}"
 
 
-def reason_chunks_by_reason_id(chunks_by_id: dict) -> dict:
-    """reason_id ("R001") -> chunk. Check results and labels are keyed by
-    reason_id; verify() and cited_chunk_id use chunk_id."""
-    return {c["reason_id"]: c for c in chunks_by_id.values() if c.get("kind") == "reason"}
+def build_query_text(row: dict, page: dict | None) -> str:
+    """The text actually embedded to rank source-of-truth chunks against.
+
+    v5 fix (2026-12-15): this used to just be row_to_query_sentence() -
+    metadata only (competitor name, source_type, keyword), e.g. "OBS
+    Studio, cited via vendor blog, for the keyword best screen recorder
+    for mac". Retrieval never saw the real cited page's content, only
+    this metadata sentence. That's why Pillar 1 (Articles) - the pillar
+    about content patterns like list structure, self-contained claims,
+    query-intent matching - consistently ranked near the bottom even for
+    a plain vendor-blog citation that pillar is clearly about: there was
+    nothing content-shaped in the query for a content-shaped chunk to
+    match against. Confirmed on the OBS Studio / "best screen recorder
+    for mac" row: Pillar 1: Articles ranked -0.064, the lowest score of
+    all 44 chunks, for a citation that is an article.
+
+    Fix: when the page fetched successfully, fold its title + opening
+    text into the query, so content-pattern chunks have something to
+    match against. Falls back to the metadata-only sentence when there's
+    no URL or the fetch failed - nothing else to embed in that case, and
+    this is exactly when a human should expect weaker retrieval (see
+    gaps.md).
+    """
+    base = row_to_query_sentence(row)
+    if page and page.get("ok") and page.get("text"):
+        title = page.get("title") or ""
+        # ~100-120 words - enough for the embedding model to pick up
+        # topic/structure signal without drowning the short metadata
+        # sentence it's appended to.
+        snippet = page["text"][:600]
+        return f"{base}. Page title: {title}. Page content: {snippet}"
+    return base
 
 
-def find_style_chunk(chunks_by_id: dict):
-    return next((c for cid, c in chunks_by_id.items() if STYLE_CHUNK_ID_SUBSTRING in cid), None)
+def rank_all_chunks(chunks: list, query_vector: list):
+    """Score every chunk, not just the top-k. Separated out from
+    retrieve_top_chunks so main() can print the full ranking - the only
+    way to actually see whether a relevant chunk missed the top-k, versus
+    just ranking imprecisely within it (two different problems)."""
+    scored = [(cosine_similarity(query_vector, c["embedding"]), c) for c in chunks]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return scored
 
 
-def resolve_bucket(source_type: str | None) -> str:
-    return DIRECT_BUCKET_BY_SOURCE_TYPE.get(source_type, "article")
+def retrieve_top_chunks(chunks: list, query_vector: list, k: int):
+    return rank_all_chunks(chunks, query_vector)[:k]
 
 
-# ------------------------------------------------------------------ step 5 -> step 6
-
-def get_structure(url: str, refresh: bool) -> dict:
-    return fetch_structure_now(url) if refresh else run_checks.load_structure(url)
-
-
-def passed_reasons(check_results: dict, reason_chunks: dict) -> list:
-    """Every reason whose check PASSED, cause-usable ones first, then by
-    Confidence. Non-cause passes (gates, guards, context) are kept for the
-    log but never sent to the LLM."""
-    rows = []
-    for rid, r in check_results.items():
-        if r.get("status") != "pass":
-            continue
-        meta = reason_chunks.get(rid, {})
-        rows.append({
-            "id": rid,
-            "reason": r.get("reason", rid),
-            "value": r.get("value"),
-            "note": r.get("note"),
-            "usable_as_cause": run_checks.is_usable_cause(r, meta),
-            "confidence": meta.get("confidence", "?"),
-            "direction": meta.get("direction", "?"),
-            "sent_to_llm": False,
-        })
-    rows.sort(key=lambda r: (not r["usable_as_cause"], CONF_RANK.get(r["confidence"], 5), r["id"]))
-    for r in [x for x in rows if x["usable_as_cause"]][:MAX_REASONS_IN_PROMPT]:
-        r["sent_to_llm"] = True
-    return rows
-
-
-def skip_reason_before_fetch(row: dict, bucket: str) -> str | None:
-    url = row.get("source_url")
-    if not url:
-        return "no source URL"
-    if (urlparse(url).hostname or "").endswith("google.com"):
-        return "google.com redirect link - the real cited page is unknown"
-    if bucket == "discussion":
-        return "discussion source - the 84-reason catalogue covers on-page/technical reasons only"
+def find_style_chunk(chunks: list):
+    for c in chunks:
+        if STYLE_CHUNK_ID_SUBSTRING in c["chunk_id"]:
+            return c
     return None
 
 
-# ------------------------------------------------------------------ prompt + tool
+def build_prompt(row: dict, bucket: str, page: dict | None, top_chunks: list, style_chunk: dict | None) -> str:
+    lines = []
+    lines.append("## Citation to explain")
+    lines.append(f"- Competitor: {row['competitor']}")
+    lines.append(f"- Keyword: {row['keyword']}")
+    lines.append(f"- Source type: {row.get('source_type') or 'unknown'}")
+    lines.append(f"- Source URL: {row.get('source_url') or '(none)'}")
+    lines.append(f"- Classified pattern (rule-based, stage 3.3): {bucket}")
+    lines.append(
+        "- Note: the source type and URL above are this citation's own real "
+        "facts. If the reference material below describes a different "
+        "source path for the same competitor+keyword (a different platform "
+        "than the source type/URL above), that's likely a different, "
+        "earlier snapshot - say so in my_read, don't merge it in silently."
+    )
+    lines.append("")
 
-def build_tool(allowed_ids: list[str]) -> dict:
-    """Tool schema for this one call. cited_chunk_id / used_chunk_ids may
-    only be one of the reason chunk ids shown (or empty), so the model
-    cannot shorten or invent an id."""
-    return {
-        "name": "draft_reasoning",
-        "description": (
-            "Write why this citation happened, grounded only in the reasons below "
-            "that passed their check on this page. Never invent a reason. 2 short "
-            "lines by default, 3 only if needed, never more. Never name a rule id "
-            "(like R001) in my_read."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "grounded": {
-                    "type": "boolean",
-                    "description": (
-                        "true only if at least one reason below genuinely explains this "
-                        "citation. If false, cited_fact and cited_chunk_id must be empty "
-                        f"strings, used_chunk_ids empty, and my_read exactly \"{IDK}\"."
-                    ),
-                },
-                "cited_fact": {
-                    "type": "string",
-                    "description": (
-                        "A short quote copied EXACTLY, word for word, from the text of the "
-                        "reason chunk named in cited_chunk_id. Empty if grounded is false."
-                    ),
-                },
-                "cited_chunk_id": {"type": "string", "enum": allowed_ids + [""]},
-                "my_read": {
-                    "type": "string",
-                    "description": (
-                        "2 short lines (3 max), plain language, no filler, no rule ids. Tie "
-                        "what this page actually does (the check findings) to why that gets "
-                        f"it cited for this keyword. If grounded is false: exactly \"{IDK}\"."
-                    ),
-                },
-                "used_chunk_ids": {"type": "array", "items": {"type": "string", "enum": allowed_ids}},
-            },
-            "required": ["grounded", "cited_fact", "cited_chunk_id", "my_read", "used_chunk_ids"],
-        },
-    }
+    lines.append("## The actual cited page")
+    if page is None:
+        lines.append("(No source URL was available, so the page was never fetched.)")
+    elif not page.get("ok"):
+        lines.append(f"(Fetch failed: {page.get('error')}. No real page text is available.)")
+    else:
+        text = page.get("text") or ""
+        words = text.split()
+        excerpt = " ".join(words[:FETCHED_PAGE_WORD_LIMIT])
+        lines.append(f"Title: {page.get('title')}")
+        lines.append(f"Text (first {min(len(words), FETCHED_PAGE_WORD_LIMIT)} of {len(words)} words):")
+        lines.append(excerpt)
+    lines.append("")
 
+    lines.append("## Retrieved reference material (rank them by relevance yourself - order below is similarity-ranked but imperfect)")
+    for score, chunk in top_chunks:
+        lines.append(f"### chunk_id: {chunk['chunk_id']}  (similarity {score:.3f})")
+        lines.append(chunk["text"])
+        lines.append("")
 
-def _short(v) -> str:
-    t = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-    return t if len(t) <= VALUE_CHAR_LIMIT else t[: VALUE_CHAR_LIMIT - 1] + "…"
+    if style_chunk and style_chunk["chunk_id"] not in [c["chunk_id"] for _, c in top_chunks]:
+        lines.append(f"### chunk_id: {style_chunk['chunk_id']}  (always included - governs HOW to write, not what)")
+        lines.append(style_chunk["text"])
+        lines.append("")
 
-
-def build_prompt(row: dict, bucket: str, structure: dict, sent: list, reason_chunks: dict, style_chunk) -> str:
-    words = (structure.get("text") or "").split()
-    lines = [
-        "## Citation to explain",
-        f"- Competitor: {row['competitor']}",
-        f"- Keyword: {row['keyword']}",
-        f"- Source type: {row.get('source_type') or 'unknown'}",
-        f"- Source URL: {row['source_url']}",
-        f"- Bucket: {bucket}",
-        "",
-        "## The cited page (same fetch the checks ran on)",
-        f"Title: {structure.get('title')}",
-        f"Text (first {min(len(words), PAGE_WORD_LIMIT)} of {len(words)} words):",
-        " ".join(words[:PAGE_WORD_LIMIT]) or "(no main text extracted)",
-        "",
-        f"## Reasons whose check PASSED on this page and can be a cause (top {len(sent)}, strongest first)",
-    ]
-    for r in sent:
-        chunk = reason_chunks[r["id"]]
-        lines += [
-            f"### chunk_id: {chunk['chunk_id']}  (confidence {r['confidence']})",
-            f"What the check found on this page: {_short(r['value'])}" + (f" ({r['note']})" if r.get("note") else ""),
-            chunk["text"],
-            "",
-        ]
-    if style_chunk:
-        lines += [
-            "## How to write it (instruction only - never quote or cite this)",
-            style_chunk["text"],
-        ]
     return "\n".join(lines)
 
-
-# ------------------------------------------------------------------ verifier (step 7: unchanged)
 
 def normalize(text: str) -> str:
     """Forgiving normalization for substring-matching a quote against a
@@ -381,14 +445,27 @@ def normalize(text: str) -> str:
     return text.strip().lower()
 
 
+def flag_platform_mismatch(row: dict, text: str) -> list:
+    """Soft check, NOT a fail: does the reasoning name a source platform
+    the row's own source_type/source_url don't mention? Returned as a
+    list of the mismatched terms found, for main() to print as a NOTE.
+    This is deliberately not auto-failed - it can be a real mismatch, or
+    it can be the rubric describing a different/earlier AI Overview
+    snapshot of the same competitor+keyword. Code can't tell which;
+    that's for you to judge, same as the exit-gate rule that you score
+    the output, not the agent."""
+    known_context = f"{(row.get('source_url') or '')} {(row.get('source_type') or '')}".lower()
+    text_lower = text.lower()
+    return [term for term in PLATFORM_TERMS if term in text_lower and term not in known_context]
+
+
 def verify(result: dict, allowed_ids: set, chunks_by_id: dict) -> str:
     """The verifier, enforced in code rather than just asked for in the
-    prompt. UNCHANGED since v2 - step 7 of the 9-step plan is "verifier
-    unchanged" and this is it. Returns a human-readable verdict string
-    starting with PASS or FAIL.
+    prompt. Returns a human-readable verdict string starting with PASS
+    or FAIL.
 
-    Key check (v2): cited_fact must be an actual substring of the chunk
-    it claims to be quoted from - not just a reference to a real
+    Key check (new in v2): cited_fact must be an actual substring of the
+    chunk it claims to be quoted from - not just a reference to a real
     chunk_id. That's what catches a claim that sounds sourced but isn't:
     citing a real chunk is easy to fake, quoting it verbatim and having
     that quote actually be checkable in code is much harder to fake."""
@@ -422,160 +499,215 @@ def verify(result: dict, allowed_ids: set, chunks_by_id: dict) -> str:
     return "PASS"
 
 
-# ------------------------------------------------------------------ soft notes (never FAIL)
-
-def soft_notes(row: dict, result: dict) -> list[str]:
-    notes = []
-    my_read = result.get("my_read") or ""
-    ids = RULE_ID_RE.findall(my_read)
-    if ids:
-        notes.append(f"my_read names rule id(s) {sorted(set(ids))} - the WHY bar says never")
-    n_lines = len([s for s in re.split(r"(?<=[.!?])\s+|\n", my_read.strip()) if s.strip()])
-    if n_lines > 3:
-        notes.append(f"my_read is {n_lines} sentences - the WHY bar says 2, 3 max")
-    known = f"{row.get('source_url') or ''} {row.get('source_type') or ''}".lower()
-    text = f"{result.get('cited_fact', '')} {my_read}".lower()
-    terms = [t for t in PLATFORM_TERMS if t in text and t not in known]
-    if terms:
-        notes.append(f"mentions {terms}, which this row's own source doesn't show")
-    return notes
-
-
-# ------------------------------------------------------------------ one row
-
-def idk_result() -> dict:
-    return {"grounded": False, "cited_fact": "", "cited_chunk_id": "", "my_read": IDK, "used_chunk_ids": []}
-
-
-def run_one_row(row: dict, labels: dict, reason_chunks: dict, style_chunk, refresh: bool, show_prompt: bool = False) -> dict:
-    bucket = resolve_bucket(row.get("source_type"))
-    out = {"bucket": bucket, "page_ok": False, "page_error": None, "llm_called": False,
-           "skip_reason": None, "passed": [], "notes": [], "result": idk_result()}
-
-    out["skip_reason"] = skip_reason_before_fetch(row, bucket)
-    structure = None
-    if out["skip_reason"] is None:
-        try:
-            structure = get_structure(row["source_url"], refresh)
-            out["page_ok"] = True
-        except Exception as e:  # noqa: BLE001 - any fetch error means no page to reason about
-            out["page_error"] = f"{type(e).__name__}: {e}"
-            out["skip_reason"] = "page could not be fetched"
-
-    if structure is not None:
-        results = checks_v1.run_all(structure, labels, {"query": row["keyword"]})
-        run_checks.save(row["source_url"], row["keyword"], results)
-        out["passed"] = passed_reasons(results, reason_chunks)
-        if not any(r["sent_to_llm"] for r in out["passed"]):
-            out["skip_reason"] = "no reason usable as a cause passed on this page"
-
-    sent = [r for r in out["passed"] if r["sent_to_llm"]]
-    allowed = [reason_chunks[r["id"]]["chunk_id"] for r in sent]
-    text_by_id = {reason_chunks[r["id"]]["chunk_id"]: reason_chunks[r["id"]]["text"] for r in sent}
-
-    if out["skip_reason"] is None:
-        prompt = build_prompt(row, bucket, structure, sent, reason_chunks, style_chunk)
-        if show_prompt:
-            print("=" * 70 + "\nPROMPT SENT TO CLAUDE\n" + "=" * 70 + f"\n{prompt}\n" + "=" * 70 + "\n")
-        response = check_citations._get_anthropic_client().messages.create(
-            model=DRAFT_MODEL,
-            max_tokens=1024,
-            tools=[build_tool(allowed)],
-            tool_choice={"type": "tool", "name": "draft_reasoning"},
-            messages=[{"role": "user", "content": prompt}],
-        )
-        out["llm_called"] = True
-        block = next((b for b in response.content if b.type == "tool_use"), None)
-        if block is None:
-            out["verdict"] = f"FAIL (no tool call returned, stop_reason={response.stop_reason})"
-            return out
-        out["result"] = block.input
-        out["notes"] = soft_notes(row, out["result"])
-
-    out["verdict"] = verify(out["result"], set(allowed), text_by_id)
-    return out
-
-
-# ------------------------------------------------------------------ CLI
-
 def main():
-    ap = argparse.ArgumentParser(description="Phase 3: why was this competitor cited? (step 6)")
-    ap.add_argument("names", nargs="*", help='"<competitor>" "<keyword>"')
-    ap.add_argument("--list", "-l", action="store_true")
-    ap.add_argument("--all", action="store_true")
-    ap.add_argument("--date", help="phase 2 run date to read, e.g. 2026-12-18 (default: newest per prompt)")
-    ap.add_argument("--refresh", action="store_true", help="re-fetch pages and re-run rows already saved")
-    args = ap.parse_args()
-
-    if args.list:
-        list_all_rows(args.date)
+    if len(sys.argv) == 2 and sys.argv[1] in ("--list", "-l"):
+        list_all_rows()
         return
+
+    if not INDEX_FILE.exists():
+        raise SystemExit(f"Missing {INDEX_FILE}. Run embed_corpus.py first.")
 
     check_citations.load_env(ENV_FILE)
-    chunks_by_id = load_chunks()
-    reason_chunks = reason_chunks_by_reason_id(chunks_by_id)
-    style_chunk = find_style_chunk(chunks_by_id)
-    labels = run_checks.load_labels()
-    print(f"{len(reason_chunks)} reasons, style: {style_chunk['chunk_id'] if style_chunk else 'MISSING'}, model: {DRAFT_MODEL}\n")
 
-    if args.all:
-        run_all(labels, reason_chunks, style_chunk, args.date, args.refresh)
+    all_chunks = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    # kind == "reason": only the R001-R084 chunks are ranked/citeable. Summary, Sources and Gaps
+    # (kind "meta") sit in the same file but are never in the pool (Dec 17, 2026).
+    chunks = [c for c in all_chunks if c["file"] == SOURCE_OF_TRUTH_FILE and c.get("kind") == "reason"]
+    style_chunk = find_style_chunk(all_chunks)
+    style_note = f"always-included style chunk: {style_chunk['chunk_id']}" if style_chunk else "WARNING: no style chunk found (check STYLE_CHUNK_ID_SUBSTRING)"
+    print(f"Using {len(chunks)} source-of-truth reason chunks ({style_note}).\n")
+
+    # Usage: python3 draft_reasoning.py [--refresh] ["<competitor>" "<keyword>"]
+    # No competitor/keyword -> the original hardcoded example (OBS Studio /
+    # best screen recorder for mac). Run --list first to see what's
+    # actually in your check files and pick a different one to test.
+    # --refresh re-fetches the page instead of using data/pages/'s cache -
+    # needed once, after the fetch_page.py Reddit fix, for any row whose
+    # page was already cached as a failed fetch before the fix.
+    rest = [a for a in sys.argv[1:] if a != "--refresh"]
+    refresh_page = "--refresh" in sys.argv[1:]
+
+    if rest and rest[0] == "--all":
+        run_all(chunks, style_chunk, refresh_page=refresh_page)
         return
 
-    if len(args.names) >= 2:
-        competitor, keyword = args.names[0], args.names[1]
+    if len(rest) >= 2:
+        target_competitor, target_keyword = rest[0], rest[1]
     else:
-        competitor, keyword = FALLBACK_ROW["competitor"], FALLBACK_ROW["keyword"]
-    row = find_citation_row(keyword, competitor, args.date)
+        target_competitor, target_keyword = FALLBACK_ROW["competitor"], FALLBACK_ROW["keyword"]
+
+    row = find_citation_row(target_keyword, target_competitor)
     if row is None:
-        row = {**FALLBACK_ROW, "competitor": competitor, "keyword": keyword}
-        print(f"NOTE: no real row for {competitor!r} / {keyword!r} - using a stand-in with no URL.\n")
+        row = {**FALLBACK_ROW, "competitor": target_competitor, "keyword": target_keyword, "source_url": None, "source_type": None}
+        print(f"NOTE: no matching real row found in data/checks/ for {target_competitor!r} / {target_keyword!r} - using a stand-in (no real URL, page fetch will be skipped).\n")
+    else:
+        print(f"Using real row from {row['_found_in_file']}\n")
+
     print(f"Row: {row}\n")
 
-    out = run_one_row(row, labels, reason_chunks, style_chunk, args.refresh, show_prompt=True)
+    from sentence_transformers import SentenceTransformer
 
-    print(f"Page: {'ok' if out['page_ok'] else (out['page_error'] or 'not fetched')}")
-    print(f"Passed reasons: {len(out['passed'])} (* = sent to the LLM)")
-    for r in out["passed"]:
-        tag = "*" if r["sent_to_llm"] else ("cause" if r["usable_as_cause"] else "     ")
-        print(f"  {tag:5} {r['id']} [{r['confidence']}] {r['reason'][:70]}")
-    if out["skip_reason"]:
-        print(f"\nNo LLM call: {out['skip_reason']}")
-    res = out["result"]
-    print(f"\nVERIFIER: {out['verdict']}")
-    print(f"Cited fact: \"{res.get('cited_fact') or ''}\"  (from {res.get('cited_chunk_id') or '(none)'})")
-    print(f"My read: {(res.get('my_read') or '').strip()}")
-    print(f"Used chunks: {res.get('used_chunk_ids') or []}")
-    for n in out["notes"]:
-        print(f"NOTE: {n}")
-    print(f"\nSaved: {save_reasoning(row, out).relative_to(BASE_DIR)}")
+    # v5 fix (2026-12-15): fetch the page BEFORE ranking chunks, not after.
+    # Retrieval needs the real page content to match content-pattern
+    # chunks against - see build_query_text(). Printed in the same place
+    # the old fetch block was, just moved earlier.
+    page = None
+    if row.get("source_url"):
+        print(f"Fetching page: {row['source_url']}{' (--refresh, ignoring cache)' if refresh_page else ''}")
+        page = fetch_page_cached(row["source_url"], refresh=refresh_page)
+        if page.get("ok"):
+            print(f"  fetched ok, {page['word_count']} words{' (from cache)' if page.get('_from_cache') else ''}")
+        else:
+            print(f"  fetch failed: {page.get('error')}")
+    print()
+
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+    query_sentence = build_query_text(row, page)
+    query_vector = model.encode([query_sentence])[0].tolist()
+
+    ranked = rank_all_chunks(chunks, query_vector)
+    print(f"Full ranking, all {len(ranked)} source-of-truth reason chunks (top {TOP_K} go to the prompt, marked *):")
+    for i, (score, c) in enumerate(ranked):
+        mark = "*" if i < TOP_K else " "
+        print(f"  {mark} {score:.3f}  {c['heading']}")
+    print()
+
+    top_chunks = ranked[:TOP_K]
+    bucket, totals, _ = classify(top_chunks, source_type=row.get("source_type"))
+    # style_chunk computed once above (right after all_chunks loads) - not reassigned here, see v4 note
+
+    prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk)
+
+    print("=" * 70)
+    print("PROMPT SENT TO CLAUDE")
+    print("=" * 70)
+    print(prompt_text)
+    print("=" * 70)
+    print()
+
+    client = check_citations._get_anthropic_client()
+    response = client.messages.create(
+        model=DRAFT_MODEL,
+        max_tokens=1024,
+        tools=[REASONING_TOOL],
+        tool_choice={"type": "tool", "name": "draft_reasoning"},
+        messages=[{"role": "user", "content": prompt_text}],
+    )
+
+    tool_block = next(b for b in response.content if b.type == "tool_use")
+    result = tool_block.input
+
+    print("RAW MODEL OUTPUT:")
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print()
+
+    allowed_ids = {c["chunk_id"] for _, c in top_chunks}
+    chunks_by_id = {c["chunk_id"]: c["text"] for _, c in top_chunks}
+    if style_chunk:
+        allowed_ids.add(style_chunk["chunk_id"])
+        chunks_by_id[style_chunk["chunk_id"]] = style_chunk["text"]
+
+    verdict = verify(result, allowed_ids, chunks_by_id)
+
+    print(f"VERIFIER: {verdict}")
+    print()
+    print("Cited fact (verbatim quote):")
+    print(f"  \"{result.get('cited_fact') or ''}\"")
+    print(f"  (from {result.get('cited_chunk_id') or '(none)'})")
+    print()
+    print("My read:")
+    print(f"  {(result.get('my_read') or '').strip()}")
+    print(f"Used chunks: {result.get('used_chunk_ids') or []}")
+
+    mismatch_terms = flag_platform_mismatch(
+        row, f"{result.get('cited_fact', '')} {result.get('my_read', '')}"
+    )
+    if mismatch_terms:
+        print()
+        print(
+            f"NOTE: this reasoning mentions {mismatch_terms}, which this citation's "
+            f"own source_type ('{row.get('source_type')}') / source_url "
+            f"('{row.get('source_url')}') don't show. Could be a different, earlier "
+            f"snapshot of the same competitor+keyword - worth checking before trusting "
+            f"this as-is, not auto-failed."
+        )
+
+    saved_path = save_reasoning(row, bucket, page, result, verdict)
+    print(f"\nSaved: {saved_path.relative_to(BASE_DIR)}")
 
 
-def run_all(labels: dict, reason_chunks: dict, style_chunk, date: str | None, refresh: bool) -> None:
-    rows = list(iter_all_rows(date))
+def run_all(chunks: list, style_chunk: dict | None, refresh_page: bool = False, refresh_reasoning: bool = False) -> None:
+    """Batch mode: run every real (competitor, keyword) row found in
+    data/checks/ through the same pipeline as the single-row path above,
+    skipping any row whose data/reasoning/ file already exists (unless
+    refresh_reasoning), same skip-if-cached idea as fetch_page.py. Prints
+    one compact line per row instead of the single-row path's full prompt
+    dump - this is meant to be run across dozens of rows, not read dump
+    by dump.
+
+    Kept as its own function rather than folded into the single-row path
+    in main(): that path is already real-tested against your live Mac
+    setup, and reshaping it risked breaking something that already works
+    for an untestable (in this sandbox) change. This duplicates a little
+    plumbing instead."""
+    from sentence_transformers import SentenceTransformer
+
+    rows = list(iter_all_rows())
     if not rows:
-        print(f"No rows found in {CHECKS_DIR}" + (f" for {date}" if date else "") + ".")
+        print(f"No rows found in {CHECKS_DIR} - nothing to run.")
         return
-    print("Reading: " + ", ".join(sorted({r['_found_in_file'] for r in rows})) + "\n")
-    ran = skipped = failed = llm = 0
+
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+    ran, skipped, failed = 0, 0, 0
+
     for row in rows:
-        label = f"{row['keyword']!r:32s} {row['competitor']!r}"
-        if not refresh and is_current(row):
+        cache_path = reasoning_cache_path(row)
+        if cache_path.exists() and not refresh_reasoning:
             skipped += 1
-            print(f"  skip (saved)  {label}")
+            print(f"  skip (already saved)   {row['keyword']!r:45s} {row['competitor']!r}")
             continue
+
         try:
-            out = run_one_row(row, labels, reason_chunks, style_chunk, refresh)
-            save_reasoning(row, out)
+            # v5 fix (2026-12-15): fetch before ranking, same reason as
+            # main() - see build_query_text().
+            page = None
+            if row.get("source_url"):
+                page = fetch_page_cached(row["source_url"], refresh=refresh_page)
+
+            query_vector = model.encode([build_query_text(row, page)])[0].tolist()
+            ranked = rank_all_chunks(chunks, query_vector)
+            top_chunks = ranked[:TOP_K]
+            bucket, _, _ = classify(top_chunks, source_type=row.get("source_type"))
+
+            prompt_text = build_prompt(row, bucket, page, top_chunks, style_chunk)
+
+            client = check_citations._get_anthropic_client()
+            response = client.messages.create(
+                model=DRAFT_MODEL,
+                max_tokens=1024,
+                tools=[REASONING_TOOL],
+                tool_choice={"type": "tool", "name": "draft_reasoning"},
+                messages=[{"role": "user", "content": prompt_text}],
+            )
+            tool_block = next(b for b in response.content if b.type == "tool_use")
+            result = tool_block.input
+
+            allowed_ids = {c["chunk_id"] for _, c in top_chunks}
+            chunks_by_id = {c["chunk_id"]: c["text"] for _, c in top_chunks}
+            if style_chunk:
+                allowed_ids.add(style_chunk["chunk_id"])
+                chunks_by_id[style_chunk["chunk_id"]] = style_chunk["text"]
+            verdict = verify(result, allowed_ids, chunks_by_id)
+
+            save_reasoning(row, bucket, page, result, verdict)
             ran += 1
-            llm += out["llm_called"]
-            why = f"no LLM: {out['skip_reason']}" if out["skip_reason"] else f"{sum(r['sent_to_llm'] for r in out['passed'])} reasons sent"
-            note = f"  [{len(out['notes'])} note(s)]" if out["notes"] else ""
-            print(f"  {out['verdict'][:50]:50s} [{out['bucket']:<10}] {label}  ({why}){note}")
-        except Exception as e:  # noqa: BLE001
+            fetch_note = "no url" if not row.get("source_url") else ("fetched" if (page and page.get("ok")) else "fetch FAILED")
+            print(f"  {verdict:60s} [{bucket:<10}] ({fetch_note:11s}) {row['keyword']!r:45s} {row['competitor']!r}")
+        except Exception as e:
             failed += 1
-            print(f"  ERROR {type(e).__name__}: {e}   {label}")
-    print(f"\n{len(rows)} rows: {ran} run ({llm} LLM calls), {skipped} already saved, {failed} errored.")
+            print(f"  ERROR: {type(e).__name__}: {e}   {row['keyword']!r:45s} {row['competitor']!r}")
+
+    print(f"\n{len(rows)} rows: {ran} run, {skipped} already saved, {failed} errored.")
     print(f"Saved under {REASONING_DIR.relative_to(BASE_DIR)}/")
 
 

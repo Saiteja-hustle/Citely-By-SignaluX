@@ -38,7 +38,6 @@ except ImportError:
 BASE_DIR = Path(__file__).parent
 HTML_DIR = BASE_DIR / "data" / "html"
 STRUCT_DIR = BASE_DIR / "data" / "structure"
-TEXT_DIR = BASE_DIR / "data" / "text"
 EVAL_FILE = BASE_DIR / "eval_pages.json"
 
 HEADERS = {
@@ -149,29 +148,22 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
     visible_dates = []
     for t in soup.find_all("time"):
         v = t.get("datetime") or _clean(t.get_text())
-        if v and re.match(r"\d{4}-\d{2}-\d{2}", v) or (v and re.search(r"\b(19|20)\d{2}\b", v) and not v.startswith("P")):
+        if v:
             visible_dates.append(v)
     dates = {
         "datePublished_jsonld": ld_dates.get("datePublished"),
         "dateModified_jsonld": ld_dates.get("dateModified"),
         "meta_published": meta(prop="article:published_time"),
         "meta_modified": meta(prop="article:modified_time") or meta(prop="og:updated_time"),
-        "time_tags": visible_dates[:5],  # any <time> on page; may be testimonial/review dates, not the page date
+        "time_tags": visible_dates[:5],
         "last_modified_header": headers.get("Last-Modified"),
     }
 
     # ---- strip noise, find main content ----
     for t in soup.find_all(NOISE_TAGS):
         t.decompose()
-    body = soup.body or soup
+    main = soup.find("main") or soup.find("article") or soup.body or soup
     body_text_all = _clean(soup.get_text(" "))
-    main = soup.find("main") or soup.find("article")
-    if main is None or _words(_clean(main.get_text(" "))) < 0.5 * _words(body_text_all):
-        main = body  # <main> missing or tiny: content lives elsewhere on the page
-
-    def _in_skip(tag) -> bool:
-        return any(p.name in ("nav", "footer", "aside") for p in tag.parents)
-
     visible_text_hits = [_clean(m.group(0)) for m in UPDATED_RE.finditer(body_text_all)][:5]
     dates["visible_text_dates"] = visible_text_hits
 
@@ -188,10 +180,13 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
     )
 
     # ---- headings with section word counts + first paragraph ----
-    # Use the whole body (a hero H1 often sits in <header> or outside <main>);
-    # skip only nav/footer/aside so menu and footer headings don't count.
-    seq = [el for el in (soup.body or soup).find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"])
-           if not _in_skip(el)]
+    seq = []
+    for el in main.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"]):
+        if el.name == "p" and _in_chrome(el):
+            continue
+        if el.name != "p" and _in_chrome(el):
+            continue
+        seq.append(el)
     headings, cur = [], None
     for el in seq:
         if el.name.startswith("h"):
@@ -208,14 +203,14 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
     h1s = [h["text"] for h in headings if h["level"] == 1]
     levels = [h["level"] for h in headings]
     skipped_level = any(b - a > 1 for a, b in zip(levels, levels[1:]))
-    first_p = next((el for el in seq if el.name == "p" and _words(_clean(el.get_text(" "))) >= 3), None)
+    first_p = main.find("p")
 
     # ---- lists / tables ----
-    tables = [t for t in main.find_all("table") if not _in_skip(t)]
+    tables = main.find_all("table")
     lists = {
-        "ul": len([x for x in main.find_all("ul") if not _in_skip(x)]),
-        "ol": len([x for x in main.find_all("ol") if not _in_skip(x)]),
-        "li": len([x for x in main.find_all("li") if not _in_skip(x)]),
+        "ul": len([x for x in main.find_all("ul") if not _in_chrome(x)]),
+        "ol": len([x for x in main.find_all("ol") if not _in_chrome(x)]),
+        "li": len([x for x in main.find_all("li") if not _in_chrome(x)]),
     }
 
     # ---- FAQ ----
@@ -247,16 +242,7 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
             main_words = _words(tx) if tx else None
         except Exception:
             main_words = None
-    import copy
-    _m = copy.copy(main)
-    for t in _m.find_all(["nav", "footer", "aside"]):
-        t.decompose()
-    main_dom_words = _words(_clean(_m.get_text(" ")))
-    # Full main text for the judgment checkers and the reason-writer: one block per line,
-    # nav/footer/aside already removed. Capped so one huge page can't blow the LLM budget.
-    full_text = re.sub(r"[ \t]+", " ", _m.get_text("\n"))
-    full_text = re.sub(r"\n\s*\n+", "\n", full_text).strip()
-    TEXT_CAP = 60000
+    main_dom_words = _words(_clean(main.get_text(" ")))
 
     return {
         "url": url,
@@ -282,8 +268,6 @@ def extract_structure(html: str, url: str, headers: dict | None = None) -> dict:
         "author": author,
         "hidden_blocks_over_40_words": hidden_blocks,
         "semantic_tags": {t: len(soup.find_all(t)) for t in ("main", "article", "nav", "section")},
-        "text": full_text[:TEXT_CAP],
-        "text_truncated": len(full_text) > TEXT_CAP,
         "word_count": {"main_trafilatura": main_words, "main_dom": main_dom_words,
                        "total_text": _words(body_text_all)},
     }
@@ -320,12 +304,6 @@ def run_one(url: str, html_file: str | None = None) -> dict:
     (HTML_DIR / f"{_key(url)}.html").write_text(html, encoding="utf-8")
     s = extract_structure(html, url, headers)
     s["http_status"] = status
-    # readable copy of the page text: data/text/<domain>[-<path>].txt
-    TEXT_DIR.mkdir(parents=True, exist_ok=True)
-    u = urlparse(url)
-    slug = re.sub(r"[^A-Za-z0-9.]+", "-", (u.netloc.removeprefix("www.") + u.path).strip("/")).strip("-")
-    (TEXT_DIR / f"{slug}.txt").write_text(s["text"], encoding="utf-8")
-    s["text_file"] = f"data/text/{slug}.txt"
     (STRUCT_DIR / f"{_key(url)}.json").write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
     return s
 
