@@ -100,17 +100,6 @@ a record of what used to be broken.
   a JS/login wall. Unknown whether it holds anything not already covered in
   source-of-truth. (2026-12-10 day log, still open)
 
-- **Bucket classification (article/discussion/backlink) silently broke for the
-  v3 catalogue.** `classify_citation.classify()` reads a leading "1."/"2."/"3."
-  off a chunk's heading to vote on its bucket - `source-of-truth/v3.md`'s
-  headings are "R001.", "R002." etc, so that vote has returned "unknown" for
-  every row since the Dec 17 SOT replacement, except the direct Reddit/YouTube
-  source-type shortcut (matches what the Dec 15/17 review sheet's Bucket
-  column already shows). `draft_reasoning.py`'s new `resolve_bucket()`
-  (step 6) works around this with the same direct shortcut plus a default of
-  "article" (v3 has no backlink-pillar reasons at all - see the entry above on
-  off-page causes). Not reviewed by Tj yet; flagging rather than silently
-  patching `classify_citation.py` itself. (2026-12-18)
 - **`data/checks/` now holds two unrelated file shapes.** `check_citations.py`
   (phase 2) writes `prompt<N>_<date>.json`; `run_checks.py` (step 5) writes
   `<sha256-of-url>.json` in the same directory. No actual filename collision
@@ -120,6 +109,21 @@ a record of what used to be broken.
 
 ## Resolved
 
+- ~~Bucket classification (article/discussion/backlink) silently broke for the
+  v3 catalogue~~ — `classify_citation.classify()` read a leading "1."/"2."/"3."
+  off a chunk's heading to vote on its bucket; `source-of-truth/v3.md`'s
+  headings are "R001.", "R002." etc, so that vote had returned "unknown" for
+  every row since the Dec 17 SOT replacement, except the direct Reddit/YouTube
+  source-type shortcut (matches what the Dec 15/17 review sheet's Bucket
+  column already showed). Fixed in `bucket_for_chunk()`: falls back to each
+  v3 reason chunk's own `category` field (new `CATEGORY_TO_BUCKET` dict) when
+  the heading has no leading number - all five v3 categories map to
+  "article", since the catalogue has no discussion- or backlink-pillar
+  reasons (see the entry above on off-page causes); the direct source_type
+  shortcut still catches discussion citations. Verified against all 84 real
+  reason chunks: 0 matched the old regex, 84/84 now resolve a bucket.
+  `draft_reasoning.py`'s `resolve_bucket()` (step 6) already had its own
+  workaround and didn't need touching. (2026-12-18)
 - ~~`draft_reasoning.py` picked reasons by embedding top-K similarity search~~
   — step 6: replaced with a deterministic pick from step 5's own check
   results - only reasons whose "Check on page" actually PASSED on the cited
