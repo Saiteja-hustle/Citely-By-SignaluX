@@ -103,17 +103,49 @@ a record of what used to be broken.
 
 ## Phase 4 — draft_action_items.py (action items)
 
-- **BLOCKING: `ACTION_CHUNK_HEADING` points at dead headings.** It maps each
-  bucket (article/discussion/backlink) to a fixed heading in
-  `source-of-truth/v1.md` (`### 1.5...`, `### 2.4...`, `### 3.4...`) to pull
-  "how to fix this" text from. The Dec 15 rewrite restructured the doc around
-  Theories and dropped every "what this means for action" section entirely —
-  none of those three headings exist anymore. `draft_task()` and the
-  `task_text()` fallback both crash on this. Needs a decision: write new
-  action sections into source-of-truth, or have the LLM draft "how" from
-  retrieved Theory chunks at runtime instead of a fixed lookup. (2026-12-15,
-  raised, not yet fixed. 2026-12-17: the file is now `source-of-truth/v3.md`,
-  with 84 reason headings and still none of those three.)
+Rebuilt 2026-12-18 (branch `phase4-action-items`). Part 1 `fetch_own_site.py`
+(rule-based own-page checks), part 2 `draft_action_items.py` (gates and gaps
+in code, one Haiku call per cited competitor page, code-set priority,
+rule-based verifier, one retry). Offline test only; not yet run on real data.
+
+- **Not yet run on real pages.** Needs `python3 fetch_own_site.py` then
+  `python3 draft_action_items.py --date 2026-12-18` on Tj's Mac. (2026-12-18)
+- **The verifier can't fully check claims about CursorClip in `why`.** It
+  enforces: the quote is real reason text, `where` is the configured page or
+  site-wide, no rule ids, and every number in task/why appears in the input.
+  A wording claim with no number ("CursorClip's page has no FAQ") is not
+  matched to the check result in code. The sheet shows both check findings
+  next to each item ("Competitor page check", "CursorClip check") so Tj can
+  compare by eye. (2026-12-18)
+- **The number rule may be strict.** Any number not in the input fails the
+  item, including harmless ones ("add 3 questions"). One retry is given. Watch
+  the retry and FAIL rate on the first real run. (2026-12-18)
+- **Priority support counts every cited article page with a saved structure,**
+  including pages whose phase 3 reasoning FAILed or skipped (the page was still
+  cited and still passes the check). Google redirect links and discussion
+  sources are never counted. (2026-12-18)
+- **Rows that share a cited page get one LLM call, not one each.** Their gaps
+  are identical (same page, same keyword). The output row lists all
+  competitors for that page. (2026-12-18)
+- **Site-level reasons can't be checked from a page fetch** (robots.txt,
+  llms.txt, sitemap, rendered DOM, external data). They come back "unknown"
+  and are never a gap. `python3 fetch_own_site.py --report` lists them.
+  (2026-12-18)
+- **No own page for "video bitrate calculator"** in `data/own_pages.json`, so
+  its rows are "no action". (2026-12-18)
+- **Technical cross-site item (price/size wording everywhere) is out of this
+  version**: it has no competitor citation behind it. Off-site profile URLs in
+  `own_pages.json` are still all null. (2026-12-18)
+- **Discussion and backlink buckets are on hold** (on-page/technical only for
+  now). Their rows show "bucket ... is on hold". (2026-12-18)
+- **`export_review_sheet.py` still calls the old phase 4 functions**
+  (`generate_action_items`, `verify_action_items`, `save_action_items`), which
+  no longer exist. It was already crashing on the dead headings. Phase 4 now
+  writes its own CSV; retire or update this script. (2026-12-18)
+- **Examples are 4 of Tj's real items, style only.** Their Why lines use GSC
+  numbers and thread research the pipeline doesn't have; the prompt says
+  never reuse their facts. Improve `data/action_item_examples.json` over time.
+  (2026-12-18)
 - **`export_review_sheet.py`'s phase 3 rows are per-bucket-per-keyword**,
   while phase 2's rows are per-citation — they don't line up 1:1 in a
   combined sheet. Needs a join key or a different layout once phase 4 is
@@ -154,6 +186,11 @@ a record of what used to be broken.
   not edited. (2026-12-18)
 
 ## Resolved
+
+- ~~BLOCKING: `ACTION_CHUNK_HEADING` pointed at dead source-of-truth headings~~
+  — phase 4 rebuilt without them: no fixed "How" text; items come from
+  gaps (competitor passes, CursorClip fails) and are grounded in the reason
+  text itself. (2026-12-18)
 
 - ~~Rubric WHY bar sat in `allowed_ids`, so the model could cite it~~ (conflicted
   with the locked "rubric is never citeable" rule) — step 6 shows it as a
