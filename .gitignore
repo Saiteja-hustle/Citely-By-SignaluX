@@ -4,3 +4,6 @@ data/reasoning/
 data/action_items/
 __pycache__/
 *.pyc
+data/html/
+data/structure/
+data/text/
