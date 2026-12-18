@@ -1,53 +1,48 @@
-"""draft_action_items.py - phase 4: action items (rebuilt 2026-12-18).
+"""draft_action_items.py - phase 4: action items (v2, 2026-12-18).
 
-Goal: per keyword, per cited competitor page, up to 3 on-page/technical
-action items for our own page, each with Priority, Task, Where, Why and a
-"Based on" trail back to the evidence. No "How", Effort or Ready prompt yet.
+Goal: per keyword, on-page/technical action items built ONLY from what the
+cited competitor pages do. No input from CursorClip's own page: phase 4 is
+unbiased, so every keyword gets items, even for a client with no page yet.
+Comparing items against the client's own page (already done / needs edit /
+needs a new page) is phase 5 (parked; fetch_own_site.py is kept for it).
 
-Two parts:
-  Part 1 (rule-based, no LLM): fetch_own_site.py fetches our own pages and
-    runs the same 84 step 5 checks on them -> data/own_checks/.
-  Part 2 (this file): code finds the GAPS, one Haiku call writes the items,
-    code sets priority and verifies.
-
-Flow, per phase 2 row of one day:
-  1. Gates (code, no LLM). A row gets "no action" with the reason when:
-     no phase 3 record for this day/URL; phase 3 verdict FAIL; phase 3 found
-     no grounded reason ("I don't know"); its bucket is on hold (discussion
-     and backlink - on-page/technical only for now); no CursorClip page is
-     configured for the keyword, or it was not fetched / fetch failed.
-  2. Gaps (code). Candidate reasons = the reasons phase 3 used for this row
-     (cited + used + sent). A gap = the competitor page PASSES the reason's
-     check, the reason is usable as a cause (run_checks.is_usable_cause),
-     and CursorClip's page FAILS the same check. CursorClip pass -> nothing
-     to fix. CursorClip unknown -> not a gap (never guessed). No gap -> no
-     action, no LLM call.
-  3. Priority (code, never the LLM). For each gap reason: count DISTINCT
-     cited competitor pages for this keyword that pass it (CursorClip fails
-     it). 3+ pages -> P1, 2 -> P2, 1 -> P3. Pages, not rows: one roundup
-     cited for 6 tools is 1 page.
-  4. LLM (one Haiku forced-tool call per distinct competitor PAGE, since
-     rows that share a page have identical gaps). Prompt = data (Tj's
-     examples, style only) + instruction + input (phase 1 context, phase 2
-     facts, phase 3 cited facts and reads, both check results per gap).
-  5. Verifier (code, rule-based). Every item: task/where/why/based_on/quote
-     non-empty; at most 3 items; `where` is the configured CursorClip URL or
-     "site-wide"; the quote is real reason text (draft_reasoning.verify(),
-     unchanged); no rule ids; every number in task/why appears in the input;
-     priority equals the code's value. On FAIL: one retry with the reason
-     fed back. Still FAIL -> the page's items are dropped and marked FAIL.
+Flow, per keyword of one day:
+  1. Gates (code, no LLM). A phase 2 row gets "no action" with the reason when:
+     no phase 3 record for this day/URL; phase 3 verdict FAIL; no grounded
+     reason; bucket on hold (discussion and backlink - on-page/technical only);
+     the competitor page structure was not saved.
+  2. Signals (code). Candidate reasons = the reasons phase 3 used for the row
+     (cited + used + sent). A signal = the competitor page PASSES the reason's
+     check and the reason is usable as a cause (run_checks.is_usable_cause).
+     Thin-page rule: a page with fewer than MIN_SECTIONS H2 sections (with a
+     paragraph under them) can't count as passing a section-based check
+     (R009-style "most H2s open short" passes vacuously on a 1-H2 page).
+  3. Merge (code). One signal per keyword + reason, backed by every cited page
+     that passes it. So one item per reason per keyword, not one per page.
+  4. Priority (code, never the LLM). Distinct cited competitor pages for this
+     keyword passing the reason: 3+ -> P1, 2 -> P2, 1 -> P3.
+  5. LLM (Haiku, forced tool). One call per keyword per batch of up to 3
+     signals (highest priority first), so no signal is dropped. Prompt = data
+     (Tj's examples, style only) + instruction + input (phase 1 context,
+     phase 2 facts, phase 3 cited facts/reads, check findings per backing page).
+  6. Verifier (code, rule-based). Every item: fields non-empty; at most 3; one
+     item per signal; `where` is "page targeting: <keyword>" or "site-wide";
+     the quote is real text from the reason's Explanation line
+     (draft_reasoning.verify(), unchanged) and at least MIN_QUOTE_WORDS words;
+     no rule ids; every number in task/why appears in the input; priority
+     equals the code's value. On FAIL: one retry with the reason fed back.
+     Still FAIL -> that batch is dropped and shown as "no action".
 
 Usage:
-  python3 fetch_own_site.py                          # part 1 first
-  python3 draft_action_items.py --date 2026-12-18 --dry-run   # gaps + priorities, no LLM
+  python3 draft_action_items.py --date 2026-12-18 --dry-run   # signals + priorities + call count, no LLM
   python3 draft_action_items.py --date 2026-12-18             # full run
   add --keyword "loom cheaper alternative" to limit, --show-prompt to print prompts
 
 Output: data/action_items/<date>/action_items.json and action_items.csv
-(columns ready to paste into the sheet tab).
 """
 import argparse
 import csv
+import inspect
 import json
 import re
 from pathlib import Path
@@ -56,7 +51,6 @@ from urllib.parse import urlparse
 import check_citations
 import checks_v1
 import draft_reasoning as dr
-import fetch_own_site
 import run_checks
 from fetch_structure import STRUCT_DIR, _key
 
@@ -65,16 +59,37 @@ EXAMPLES_FILE = BASE_DIR / "data" / "action_item_examples.json"
 PROMPTS_FILE = BASE_DIR / "data" / "prompts.json"
 OUT_DIR = BASE_DIR / "data" / "action_items"
 
-PIPELINE = "phase4-v1"
+PIPELINE = "phase4-v2"
 MODEL = dr.DRAFT_MODEL  # Haiku by default (REASONING_MODEL env var overrides)
-MAX_ITEMS = 3
+MAX_ITEMS = 3            # per LLM call (= per batch of signals)
+MAX_P3_PER_SIGNAL = 4    # phase 3 lines shown per signal in the prompt
+MIN_SECTIONS = 3         # thin-page rule: H2s with a paragraph under them
+MIN_QUOTE_WORDS = 5
 ACTION_BUCKETS = {"article"}  # on-page/technical only; discussion + backlink on hold
 SITE_WIDE = "site-wide"
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
+
+def where_for(keyword: str) -> str:
+    return f"page targeting: {keyword}"
+
+
+def _section_reasons() -> set[str]:
+    """Reasons whose check reads the page's sections (headings / first paragraphs)."""
+    out = set()
+    for name, fn in inspect.getmembers(checks_v1, inspect.isfunction):
+        if re.fullmatch(r"r\d{3}", name):
+            src = inspect.getsource(fn)
+            if "headings" in src or "h2_h3" in src or "first_para" in src:
+                out.add(name.upper())
+    return out
+
+
+SECTION_REASONS = _section_reasons()
+
 CSV_COLUMNS = ["Keyword", "Status", "Priority", "Task", "Where", "Why", "Based on",
-               "Competitor page check", "CursorClip check", "Pages backing it",
-               "Competitors", "Source URL", "Verdict", "Notes"]
+               "Pages backing it", "Competitors", "Source URLs", "Competitor page checks",
+               "Verdict", "Notes"]
 
 
 # ------------------------------------------------------------------ inputs
@@ -110,8 +125,7 @@ def phase2_file_facts(date: str | None) -> dict:
 
 
 def phase2_rows(date: str | None, keyword: str | None = None) -> list[dict]:
-    """Phase 2 rows, de-duplicated (a competitor can be both known and
-    discovered: same keyword + name + URL is one row)."""
+    """Phase 2 rows, de-duplicated (same keyword + name + URL is one row)."""
     seen, rows = set(), []
     for r in dr.iter_all_rows(date):
         if keyword and r["keyword"] != keyword:
@@ -134,16 +148,22 @@ def load_phase3(row: dict) -> dict | None:
         return None
 
 
-def cached_checks(url: str, keyword: str, labels: dict) -> dict | None:
+def h2_sections(structure: dict) -> int:
+    return sum(1 for h in structure.get("headings") or [] if h.get("level") == 2 and h.get("first_para_words"))
+
+
+def cached_page(url: str, keyword: str, labels: dict) -> dict | None:
     """Competitor page checks, re-run (code only) from the structure phase 3
-    already fetched. Never fetches: phase 4 adds no competitor network calls."""
+    already fetched. Never fetches. Returns {checks, sections, thin}."""
     p = STRUCT_DIR / f"{_key(url)}.json"
     if not p.exists():
         return None
-    return checks_v1.run_all(json.loads(p.read_text(encoding="utf-8")), labels, {"query": keyword})
+    s = json.loads(p.read_text(encoding="utf-8"))
+    n = h2_sections(s)
+    return {"checks": checks_v1.run_all(s, labels, {"query": keyword}), "sections": n, "thin": n < MIN_SECTIONS}
 
 
-# ------------------------------------------------------------------ gates + gaps
+# ------------------------------------------------------------------ gates + signals
 
 def gate(row: dict, rec: dict | None) -> str | None:
     """None = row can produce action items; else the plain-words reason it can't."""
@@ -163,19 +183,6 @@ def gate(row: dict, rec: dict | None) -> str | None:
     return None
 
 
-def own_page_problem(own_url: str | None, own: dict | None) -> str | None:
-    """None = CursorClip's page for this keyword is fetched and checked."""
-    if own_url is None:
-        return "no CursorClip page configured for this keyword (data/own_pages.json)"
-    if own is None:
-        return "CursorClip page not fetched yet (run fetch_own_site.py)"
-    if own.get("url") != own_url:
-        return "CursorClip page was fetched for a different URL (re-run fetch_own_site.py)"
-    if not own.get("ok"):
-        return f"CursorClip page fetch failed: {own.get('error')}"
-    return None
-
-
 def candidate_reasons(rec: dict, chunks: dict) -> list[str]:
     """Reason ids phase 3 used for this row: cited + used + sent to the LLM."""
     res = rec.get("result") or {}
@@ -185,38 +192,39 @@ def candidate_reasons(rec: dict, chunks: dict) -> list[str]:
     return list(dict.fromkeys(ids))  # unique, order kept
 
 
-def find_gaps(cands: list[str], theirs: dict, ours: dict, reason_chunks: dict) -> tuple[list[dict], dict]:
-    """Gaps = competitor passes + usable as a cause + CursorClip fails.
-    Also returns a log: reason id -> why it is or isn't a gap."""
-    gaps, log = [], {}
-    for rid in cands:
-        t, o, meta = theirs.get(rid), ours.get(rid), reason_chunks.get(rid, {})
-        if not t or t.get("status") != "pass":
-            log[rid] = "competitor page does not pass it on re-check"
-        elif not run_checks.is_usable_cause(t, meta):
-            log[rid] = "not usable as a cause"
-        elif not o:
-            log[rid] = "no CursorClip result"
-        elif o.get("status") == "pass":
-            log[rid] = "CursorClip already passes"
-        elif o.get("status") != "fail":
-            log[rid] = f"CursorClip status is '{o.get('status')}' - not decided, not guessed"
-        else:
-            log[rid] = "GAP"
-            gaps.append({"id": rid, "chunk_id": meta.get("chunk_id"), "heading": meta.get("heading", rid),
-                         "reason_text": meta.get("text", ""), "confidence": meta.get("confidence", "?"),
-                         "theirs": t.get("value"), "theirs_note": t.get("note"),
-                         "ours": o.get("value"), "ours_note": o.get("note")})
-    return gaps, log
+def counts_as_pass(rid: str, page: dict) -> bool:
+    """Page passes the reason, and the pass is not a thin-page (vacuous) pass."""
+    if (page["checks"].get(rid) or {}).get("status") != "pass":
+        return False
+    return not (page["thin"] and rid in SECTION_REASONS)
 
 
-def count_support(rid: str, page_checks: dict) -> int:
-    """Distinct cited competitor pages (this keyword) that pass this reason."""
-    return sum(1 for res in page_checks.values() if (res.get(rid) or {}).get("status") == "pass")
+def signal_status(rid: str, page: dict, meta: dict) -> str:
+    """'SIGNAL' or the plain-words reason it isn't one."""
+    t = page["checks"].get(rid)
+    if not t or t.get("status") != "pass":
+        return "competitor page does not pass it on re-check"
+    if not run_checks.is_usable_cause(t, meta):
+        return "not usable as a cause"
+    if not counts_as_pass(rid, page):
+        return f"thin page ({page['sections']} H2 section(s), need {MIN_SECTIONS}) - pass is vacuous"
+    return "SIGNAL"
+
+
+def count_support(rid: str, pages: dict) -> int:
+    """Distinct cited competitor pages (this keyword) that really pass this reason."""
+    return sum(1 for pg in pages.values() if counts_as_pass(rid, pg))
 
 
 def priority_from_count(n: int) -> str:
     return "P1" if n >= 3 else "P2" if n == 2 else "P3"
+
+
+def explanation_text(reason_text: str) -> str:
+    """The reason's Explanation line: the only text a quote may come from.
+    Falls back to the whole reason text if the line is missing."""
+    m = re.search(r"\*\*Explanation:\*\*\s*(.+)", reason_text or "")
+    return m.group(1).strip() if m else (reason_text or "")
 
 
 # ------------------------------------------------------------------ prompt + tool
@@ -236,43 +244,39 @@ def build_input(job: dict) -> str:
         + (", ".join(f"{k} {v}" for k, v in ctx.items()) if ctx else "Search Console / GA4 not connected yet - no position or traffic numbers."),
         f"Phase 2: AI Overview present: {job['phase2'].get('overview_present')}; "
         f"CursorClip named in it: {job['phase2'].get('cursorclip_named')}",
-        f"Cited competitor page: {job['source_url']} (source type: {job['source_type']})",
-        f"Competitor(s) the AI named with this page: {', '.join(job['competitors'])}",
-        f"CursorClip's own page for this keyword: {job['own_url']}",
         "",
-        "Phase 3 (verified reasoning about why the competitor page was cited):",
+        "SIGNALS (what the cited competitor pages do that helped them get cited). Write items only for these:",
     ]
-    for p3 in job["phase3"]:
-        lines.append(f"- {p3['competitor']}: cited fact \"{p3['cited_fact']}\" ({p3['cited_chunk_id']}). Read: {p3['my_read']}")
-    lines += ["", "GAPS (competitor page passes the check, CursorClip's page fails it). Write items only for these:"]
-    for g in job["gaps"]:
-        lines += [
-            f"### chunk_id: {g['chunk_id']}   priority (set by code): {g['priority']}   "
-            f"cited pages passing it: {g['support']}",
-            f"Competitor page check finding: {_short(g['theirs'])}" + (f" ({g['theirs_note']})" if g.get("theirs_note") else ""),
-            f"CursorClip page check finding: {_short(g['ours'])}" + (f" ({g['ours_note']})" if g.get("ours_note") else ""),
-            "REASON TEXT (cited_fact must be copied exactly from here):",
-            g["reason_text"],
-            "",
-        ]
+    for g in job["signals"]:
+        lines += [f"### chunk_id: {g['chunk_id']}   priority (set by code): {g['priority']}   "
+                  f"cited pages passing it: {g['support']}"]
+        for pg in g["pages"]:
+            lines.append(f"- Page {pg['url']} ({', '.join(pg['competitors'])}): check finding {_short(pg['finding'])}"
+                         + (f" ({pg['note']})" if pg.get("note") else ""))
+        for p3 in g["phase3"][:MAX_P3_PER_SIGNAL]:
+            lines.append(f"- Phase 3 on {p3['competitor']}: cited fact \"{p3['cited_fact']}\". Read: {p3['my_read']}")
+        lines += ["REASON (for context):", g["reason_text"],
+                  "QUOTE TEXT (cited_fact must be copied exactly from here):", g["quote_text"], ""]
     return "\n".join(lines)
 
 
 INSTRUCTION = f"""## INSTRUCTION
-Write up to {MAX_ITEMS} action items that fix the GAPS for CursorClip's own page.
-Base every item on the cited facts and the check findings first, then on the phase 3 read.
+Write one action item per SIGNAL (up to {MAX_ITEMS}) for CursorClip's page that targets this keyword.
+Items come only from what the cited competitor pages do. CursorClip's own page was NOT checked:
+never say what CursorClip's page has, lacks or does. The item must work whether that page exists or not.
+Base every item on the check findings and phase 3 cited facts first, then on the phase 3 reads.
 Rules:
-- One item per gap at most. Never more than {MAX_ITEMS} items. Fewer is fine.
-- task: one imperative sentence, 20 words or fewer, saying what to change on CursorClip's page.
+- One item per signal at most. Never more than {MAX_ITEMS} items.
+- task: one imperative sentence, 20 words or fewer, saying what CursorClip's page should have or do.
 - where: exactly one of the allowed values.
-- why: 2 sentences, 3 at most. Say what the competitor page does (from its check finding or the
-  phase 3 read), then what CursorClip's page does instead (from its check finding). Plain words.
-- based_on_chunk_id: the chunk_id of the gap this item fixes.
-- cited_fact: copied word for word from that gap's REASON TEXT. Never from the page or a check finding.
+- why: 2 sentences, 3 at most. Say what the cited pages do (name at least one), then why that gets
+  pages cited (from the QUOTE TEXT). Plain words.
+- based_on_chunk_id: the chunk_id of the signal this item comes from.
+- cited_fact: copied word for word from that signal's QUOTE TEXT, at least {MIN_QUOTE_WORDS} words.
+  Never from the reason title, the page or a check finding.
 - On-page and technical only. No submissions, outreach, backlinks, Reddit or YouTube work.
 - Never invent a number, date, price, title or fact that is not in the INPUT. Never name a rule id like R009.
-- The EXAMPLES show style only. Never reuse their facts or numbers.
-- If a fact about CursorClip that you need is not in the INPUT, write [VERIFY: what to check]."""
+- The EXAMPLES show style only. Never reuse their facts or numbers."""
 
 
 def build_prompt(job: dict, examples: list[dict]) -> str:
@@ -282,10 +286,10 @@ def build_prompt(job: dict, examples: list[dict]) -> str:
     return "\n".join(ex) + "\n\n" + INSTRUCTION + "\n\n" + job["input_text"]
 
 
-def build_tool(gap_chunk_ids: list[str], allowed_where: list[str]) -> dict:
+def build_tool(signal_chunk_ids: list[str], allowed_where: list[str]) -> dict:
     return {
         "name": "write_action_items",
-        "description": f"Up to {MAX_ITEMS} on-page/technical action items, each fixing one listed gap.",
+        "description": f"Up to {MAX_ITEMS} on-page/technical action items, one per listed signal.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -298,10 +302,10 @@ def build_tool(gap_chunk_ids: list[str], allowed_where: list[str]) -> dict:
                             "task": {"type": "string", "description": "One imperative sentence, 20 words or fewer."},
                             "where": {"type": "string", "enum": allowed_where},
                             "why": {"type": "string", "description": "2 sentences, 3 max. Only facts from the INPUT."},
-                            "based_on_chunk_id": {"type": "string", "enum": gap_chunk_ids},
+                            "based_on_chunk_id": {"type": "string", "enum": signal_chunk_ids},
                             "cited_fact": {"type": "string", "description": (
-                                "Copied EXACTLY, word for word, from the REASON TEXT of based_on_chunk_id. "
-                                "Never from the page or a check finding; never shortened or reworded.")},
+                                f"Copied EXACTLY, word for word, from the QUOTE TEXT of based_on_chunk_id, "
+                                f"at least {MIN_QUOTE_WORDS} words. Never the reason title, the page or a check finding.")},
                         },
                         "required": ["task", "where", "why", "based_on_chunk_id", "cited_fact"],
                     },
@@ -318,44 +322,53 @@ def _numbers(text: str) -> set[str]:
     return {n.replace(",", "").rstrip(".") for n in NUM_RE.findall(text or "")}
 
 
+def allowed_where(job: dict) -> list[str]:
+    return [where_for(job["keyword"]), SITE_WIDE]
+
+
 def verify_items(items: list[dict], job: dict) -> str:
     if not items:
-        return "FAIL (no items returned although gaps exist)"
+        return "FAIL (no items returned although signals exist)"
     if len(items) > MAX_ITEMS:
         return f"FAIL ({len(items)} items, max {MAX_ITEMS})"
-    gap_by_cid = {g["chunk_id"]: g for g in job["gaps"]}
-    text_by_id = {cid: g["reason_text"] for cid, g in gap_by_cid.items()}
-    allowed_where = {job["own_url"], SITE_WIDE}
+    by_cid = {g["chunk_id"]: g for g in job["signals"]}
+    quote_by_id = {cid: g["quote_text"] for cid, g in by_cid.items()}
+    wheres = set(allowed_where(job))
     input_numbers = _numbers(job["input_text"])
     cids = [it.get("based_on_chunk_id") for it in items]
     if len(cids) != len(set(cids)):
-        return "FAIL (two items fix the same gap - one item per gap)"
+        return "FAIL (two items for the same signal - one item per signal)"
     for i, it in enumerate(items, 1):
         for f in ("task", "where", "why", "based_on_chunk_id", "cited_fact", "priority"):
             if not str(it.get(f) or "").strip():
                 return f"FAIL (item {i}: '{f}' is empty)"
-        if it["where"] not in allowed_where:
-            return f"FAIL (item {i}: where '{it['where']}' is not CursorClip's page or site-wide)"
+        if it["where"] not in wheres:
+            return f"FAIL (item {i}: where '{it['where']}' is not an allowed value)"
+        if it["based_on_chunk_id"] not in by_cid:
+            return f"FAIL (item {i}: chunk id is not one of the signals)"
         quote_check = dr.verify({"grounded": True, "cited_fact": it["cited_fact"],
                                  "cited_chunk_id": it["based_on_chunk_id"], "my_read": it["why"],
                                  "used_chunk_ids": [it["based_on_chunk_id"]]},
-                                set(gap_by_cid), text_by_id)
+                                set(by_cid), quote_by_id)
         if not quote_check.startswith("PASS"):
-            return f"FAIL (item {i}: {quote_check[6:-1] if quote_check.startswith('FAIL (') else quote_check})"
+            detail = quote_check[6:-1] if quote_check.startswith("FAIL (") else quote_check
+            return f"FAIL (item {i}: {detail} - quote must come from the QUOTE TEXT, the Explanation line)"
+        if len(it["cited_fact"].split()) < MIN_QUOTE_WORDS:
+            return f"FAIL (item {i}: quote shorter than {MIN_QUOTE_WORDS} words)"
         if dr.RULE_ID_RE.search(f"{it['task']} {it['why']}"):
             return f"FAIL (item {i}: names a rule id)"
         invented = sorted(_numbers(f"{it['task']} {it['why']}") - input_numbers)
         if invented:
             return f"FAIL (item {i}: number(s) {invented} not in the input)"
-        expected = gap_by_cid[it["based_on_chunk_id"]]["priority"]
+        expected = by_cid[it["based_on_chunk_id"]]["priority"]
         if it["priority"] != expected:
             return f"FAIL (item {i}: priority {it['priority']} != code's {expected})"
     return "PASS"
 
 
 def attach_priority(items: list[dict], job: dict) -> list[dict]:
-    gap_by_cid = {g["chunk_id"]: g for g in job["gaps"]}
-    return [{**it, "priority": (gap_by_cid.get(it.get("based_on_chunk_id")) or {}).get("priority", "")} for it in items]
+    by_cid = {g["chunk_id"]: g for g in job["signals"]}
+    return [{**it, "priority": (by_cid.get(it.get("based_on_chunk_id")) or {}).get("priority", "")} for it in items]
 
 
 # ------------------------------------------------------------------ LLM call (+ one retry)
@@ -373,7 +386,7 @@ def draft_items(job: dict, examples: list[dict], show_prompt: bool = False) -> d
     prompt = build_prompt(job, examples)
     if show_prompt:
         print("=" * 70 + f"\n{prompt}\n" + "=" * 70)
-    tool = build_tool([g["chunk_id"] for g in job["gaps"]], [job["own_url"], SITE_WIDE])
+    tool = build_tool([g["chunk_id"] for g in job["signals"]], allowed_where(job))
     out = {"llm_calls": 1, "retried": False, "first_attempt": None}
     items = _call(prompt, tool)
     items = attach_priority(items, job) if items is not None else None
@@ -395,64 +408,72 @@ def draft_items(job: dict, examples: list[dict], show_prompt: bool = False) -> d
 # ------------------------------------------------------------------ build jobs
 
 def build_jobs(date: str | None, keyword: str | None, labels: dict, chunks: dict) -> tuple[list[dict], list[dict]]:
-    """Returns (jobs, no_action_rows). A job = one distinct cited competitor
-    page for one keyword that has at least one gap."""
+    """Returns (jobs, no_action_rows). A job = one keyword's batch of up to
+    MAX_ITEMS merged signals (one signal per keyword + reason)."""
     reason_chunks = dr.reason_chunks_by_reason_id(chunks)
     facts = phase2_file_facts(date)
-    rows = phase2_rows(date, keyword)
-    no_action, jobs_by_page = [], {}
+    no_action, jobs = [], []
     by_kw: dict[str, list[dict]] = {}
-    for r in rows:
+    for r in phase2_rows(date, keyword):
         by_kw.setdefault(r["keyword"], []).append(r)
 
     for kw, kw_rows in by_kw.items():
-        own_url = next((u for k, u in fetch_own_site.own_targets() if k == kw), None)
-        own = fetch_own_site.load_own_checks(kw) if own_url else None
-        own_block = own_page_problem(own_url, own)
-
         # distinct cited competitor pages for this keyword (support counting)
-        page_checks = {}
+        pages = {}
         for r in kw_rows:
             url = r.get("source_url")
-            if (url and url not in page_checks and dr.resolve_bucket(r.get("source_type")) in ACTION_BUCKETS
+            if (url and url not in pages and dr.resolve_bucket(r.get("source_type")) in ACTION_BUCKETS
                     and not (urlparse(url).hostname or "").endswith("google.com")):
-                res = cached_checks(url, kw, labels)
-                if res is not None:
-                    page_checks[url] = res
+                pg = cached_page(url, kw, labels)
+                if pg is not None:
+                    pages[url] = pg
 
+        signals: dict[str, dict] = {}
         for r in kw_rows:
             rec = load_phase3(r)
-            why_not = gate(r, rec) or own_block
+            why_not = gate(r, rec)
             if why_not:
                 no_action.append({**r, "notes": why_not})
                 continue
-            theirs = page_checks.get(r["source_url"])
-            if theirs is None:
+            pg = pages.get(r["source_url"])
+            if pg is None:
                 no_action.append({**r, "notes": "competitor page structure not saved (re-run draft_reasoning.py)"})
                 continue
-            gaps, log = find_gaps(candidate_reasons(rec, chunks), theirs, own["results"], reason_chunks)
-            if not gaps:
-                no_action.append({**r, "notes": "no gap: " + "; ".join(f"{k}: {v}" for k, v in log.items())})
-                continue
-            for g in gaps:
-                g["support"] = count_support(g["id"], page_checks)
-                g["priority"] = priority_from_count(g["support"])
             res = rec.get("result") or {}
             p3 = {"competitor": r["competitor"], "cited_fact": res.get("cited_fact", ""),
                   "cited_chunk_id": res.get("cited_chunk_id", ""), "my_read": res.get("my_read", "")}
-            key = (kw, r["source_url"])
-            if key in jobs_by_page:  # same page, more competitors: identical gaps
-                j = jobs_by_page[key]
-                j["competitors"].append(r["competitor"])
-                j["phase3"].append(p3)
-                continue
-            jobs_by_page[key] = {
-                "keyword": kw, "source_url": r["source_url"], "source_type": r.get("source_type"),
-                "competitors": [r["competitor"]], "own_url": own_url, "gaps": gaps, "gap_log": log,
-                "phase1": phase1_context(kw), "phase2": facts.get(kw, {}), "phase3": [p3],
-                "check_file": r.get("_found_in_file"),
-            }
-    jobs = list(jobs_by_page.values())
+            log, hit = {}, False
+            for rid in candidate_reasons(rec, chunks):
+                meta = reason_chunks.get(rid, {})
+                st = signal_status(rid, pg, meta)
+                log[rid] = st
+                if st != "SIGNAL":
+                    continue
+                hit = True
+                g = signals.setdefault(rid, {
+                    "id": rid, "chunk_id": meta.get("chunk_id"), "heading": meta.get("heading", rid),
+                    "reason_text": meta.get("text", ""), "quote_text": explanation_text(meta.get("text", "")),
+                    "confidence": meta.get("confidence", "?"), "pages": [], "phase3": [], "rows": []})
+                page_entry = next((x for x in g["pages"] if x["url"] == r["source_url"]), None)
+                if page_entry is None:
+                    t = pg["checks"][rid]
+                    g["pages"].append({"url": r["source_url"], "competitors": [r["competitor"]],
+                                       "finding": t.get("value"), "note": t.get("note")})
+                elif r["competitor"] not in page_entry["competitors"]:
+                    page_entry["competitors"].append(r["competitor"])
+                if not any(x["competitor"] == p3["competitor"] for x in g["phase3"]):
+                    g["phase3"].append(p3)
+                g["rows"].append(r["competitor"])
+            if not hit:
+                no_action.append({**r, "notes": "no usable reason: " + "; ".join(f"{k}: {v}" for k, v in log.items())})
+
+        for g in signals.values():
+            g["support"] = count_support(g["id"], pages)
+            g["priority"] = priority_from_count(g["support"])
+        ordered = sorted(signals.values(), key=lambda g: (-g["support"], g["id"]))
+        for i in range(0, len(ordered), MAX_ITEMS):
+            jobs.append({"keyword": kw, "batch": i // MAX_ITEMS + 1, "signals": ordered[i:i + MAX_ITEMS],
+                         "phase1": phase1_context(kw), "phase2": facts.get(kw, {})})
     for j in jobs:
         j["input_text"] = build_input(j)
     return jobs, no_action
@@ -460,33 +481,38 @@ def build_jobs(date: str | None, keyword: str | None, labels: dict, chunks: dict
 
 # ------------------------------------------------------------------ output
 
+def _signal_cols(g: dict) -> dict:
+    comps = list(dict.fromkeys(c for pg in g["pages"] for c in pg["competitors"]))
+    return {"Pages backing it": g["support"], "Competitors": ", ".join(comps),
+            "Source URLs": "\n".join(pg["url"] for pg in g["pages"]),
+            "Competitor page checks": "\n".join(f"{pg['url']}: {_short(pg['finding'], 120)}" for pg in g["pages"])}
+
+
 def item_rows(job: dict) -> list[dict]:
-    gap_by_cid = {g["chunk_id"]: g for g in job["gaps"]}
-    out, seen = [], set()
+    by_cid = {g["chunk_id"]: g for g in job["signals"]}
+    out = []
     for it in job.get("items") or []:
-        k = re.sub(r"\W+", " ", it["task"].lower()).strip()
-        if k in seen:
-            continue
-        seen.add(k)
-        g = gap_by_cid[it["based_on_chunk_id"]]
+        g = by_cid[it["based_on_chunk_id"]]
         out.append({"Keyword": job["keyword"], "Status": "action", "Priority": it["priority"],
                     "Task": it["task"], "Where": it["where"], "Why": it["why"],
-                    "Based on": f"{g['heading']}: \"{it['cited_fact']}\"",
-                    "Competitor page check": _short(g["theirs"]), "CursorClip check": _short(g["ours"]),
-                    "Pages backing it": g["support"], "Competitors": ", ".join(job["competitors"]),
-                    "Source URL": job["source_url"], "Verdict": job["verdict"], "Notes": ""})
-    if not out:
-        out.append({"Keyword": job["keyword"], "Status": "no action", "Priority": "", "Task": "", "Where": "",
-                    "Why": "", "Based on": "", "Competitor page check": "", "CursorClip check": "",
-                    "Pages backing it": "", "Competitors": ", ".join(job["competitors"]),
-                    "Source URL": job["source_url"], "Verdict": job.get("verdict", ""),
-                    "Notes": "items failed the verifier twice - dropped, not shipped"})
+                    "Based on": f"{g['heading']}: \"{it['cited_fact']}\"", **_signal_cols(g),
+                    "Verdict": job["verdict"], "Notes": ""})
+    drafted = {it["based_on_chunk_id"] for it in job.get("items") or []}
+    for g in job["signals"]:
+        if g["chunk_id"] in drafted:
+            continue
+        note = ("items failed the verifier twice - dropped, not shipped" if job.get("verdict", "").startswith("FAIL")
+                else "model wrote no item for this signal")
+        out.append({c: "" for c in CSV_COLUMNS} | {"Keyword": job["keyword"], "Status": "no action",
+                                                   "Priority": g["priority"], "Based on": g["heading"],
+                                                   **_signal_cols(g), "Verdict": job.get("verdict", ""),
+                                                   "Notes": note})
     return out
 
 
 def no_action_row(r: dict) -> dict:
     return {c: "" for c in CSV_COLUMNS} | {"Keyword": r["keyword"], "Status": "no action",
-                                           "Competitors": r["competitor"], "Source URL": r.get("source_url") or "",
+                                           "Competitors": r["competitor"], "Source URLs": r.get("source_url") or "",
                                            "Notes": r["notes"]}
 
 
@@ -498,7 +524,7 @@ def save(date_label: str, jobs: list[dict], no_action: list[dict]) -> Path:
         indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     order = {"P1": 0, "P2": 1, "P3": 2, "": 3}
     rows = [x for j in jobs for x in item_rows(j)]
-    rows.sort(key=lambda x: (x["Keyword"], order.get(x["Priority"], 3)))
+    rows.sort(key=lambda x: (x["Keyword"], x["Status"] != "action", order.get(x["Priority"], 3)))
     rows += sorted((no_action_row(r) for r in no_action), key=lambda x: x["Keyword"])
     with (d / "action_items.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
@@ -510,22 +536,24 @@ def save(date_label: str, jobs: list[dict], no_action: list[dict]) -> Path:
 # ------------------------------------------------------------------ CLI
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Phase 4: action items from phase 2 + 3 + own-page checks")
+    ap = argparse.ArgumentParser(description="Phase 4: action items from phase 2 + 3 (no own-page input)")
     ap.add_argument("--date", help="phase 2 run date, e.g. 2026-12-18 (default: newest per prompt)")
     ap.add_argument("--keyword", help="limit to one keyword")
-    ap.add_argument("--dry-run", action="store_true", help="show gaps and priorities; no LLM calls, nothing saved")
+    ap.add_argument("--dry-run", action="store_true", help="show signals and priorities; no LLM calls, nothing saved")
     ap.add_argument("--show-prompt", action="store_true")
     args = ap.parse_args()
 
     labels = run_checks.load_labels()
     chunks = dr.load_chunks()
     jobs, no_action = build_jobs(args.date, args.keyword, labels, chunks)
-    print(f"{len(jobs)} competitor page(s) with gaps -> {len(jobs)} LLM call(s) (+1 retry each at most); "
-          f"{len(no_action)} row(s) with no action.\n")
+    n_sig = sum(len(j["signals"]) for j in jobs)
+    print(f"{n_sig} signal(s) across {len({j['keyword'] for j in jobs})} keyword(s) -> {len(jobs)} LLM call(s) "
+          f"(+1 retry each at most); {len(no_action)} row(s) with no action.\n")
     for j in jobs:
-        print(f"  [{j['keyword']}] {j['source_url']}  ({', '.join(j['competitors'])})")
-        for g in j["gaps"]:
-            print(f"      {g['priority']}  {g['id']} {g['heading'][:60]}  ({g['support']} page(s))")
+        print(f"  [{j['keyword']}] batch {j['batch']}")
+        for g in j["signals"]:
+            comps = ", ".join(dict.fromkeys(c for pg in g["pages"] for c in pg["competitors"]))
+            print(f"      {g['priority']}  {g['id']} {g['heading'][:55]}  ({g['support']} page(s); {comps})")
     if args.dry_run:
         print("\nNo action:")
         for r in no_action:
@@ -541,7 +569,7 @@ def main() -> None:
         j.update(draft_items(j, examples, args.show_prompt))
         calls += j["llm_calls"]
         print(f"  {j['verdict'][:60]:60s} {len(j['items'])} item(s){'  [retried]' if j['retried'] else ''}  "
-              f"[{j['keyword']}] {', '.join(j['competitors'])}")
+              f"[{j['keyword']}] batch {j['batch']}")
     d = save(args.date or "latest", jobs, no_action)
     print(f"\n{calls} LLM call(s). Saved {d.relative_to(BASE_DIR)}/action_items.csv and .json")
 

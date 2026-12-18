@@ -103,39 +103,51 @@ a record of what used to be broken.
 
 ## Phase 4 — draft_action_items.py (action items)
 
-Rebuilt 2026-12-18 (branch `phase4-action-items`). Part 1 `fetch_own_site.py`
-(rule-based own-page checks), part 2 `draft_action_items.py` (gates and gaps
-in code, one Haiku call per cited competitor page, code-set priority,
-rule-based verifier, one retry). Offline test only; not yet run on real data.
+v2 2026-12-18 (branch `phase4-action-items`). No CursorClip input: items come
+only from what the cited competitor pages do, merged per keyword + reason,
+priority by distinct cited pages (3+ P1, 2 P2, 1 P3), one Haiku call per
+keyword per batch of up to 3 signals, rule-based verifier, one retry.
+Offline test only; v2 not yet run on real data.
 
-- **Not yet run on real pages.** Needs `python3 fetch_own_site.py` then
-  `python3 draft_action_items.py --date 2026-12-18` on Tj's Mac. (2026-12-18)
-- **The verifier can't fully check claims about CursorClip in `why`.** It
-  enforces: the quote is real reason text, `where` is the configured page or
-  site-wide, no rule ids, and every number in task/why appears in the input.
-  A wording claim with no number ("CursorClip's page has no FAQ") is not
-  matched to the check result in code. The sheet shows both check findings
-  next to each item ("Competitor page check", "CursorClip check") so Tj can
-  compare by eye. (2026-12-18)
-- **The number rule may be strict.** Any number not in the input fails the
-  item, including harmless ones ("add 3 questions"). One retry is given. Watch
-  the retry and FAIL rate on the first real run. (2026-12-18)
-- **Priority support counts every cited article page with a saved structure,**
-  including pages whose phase 3 reasoning FAILed or skipped (the page was still
-  cited and still passes the check). Google redirect links and discussion
-  sources are never counted. (2026-12-18)
-- **Rows that share a cited page get one LLM call, not one each.** Their gaps
-  are identical (same page, same keyword). The output row lists all
-  competitors for that page. (2026-12-18)
-- **Site-level reasons can't be checked from a page fetch** (robots.txt,
-  llms.txt, sitemap, rendered DOM, external data). They come back "unknown"
-  and are never a gap. `python3 fetch_own_site.py --report` lists them.
+- **v1 real run (Dec 18, gap-based) findings, fixed in v2:** (a) the same item
+  repeated once per competitor page (puppydog x6, free-videoconverter x2) ->
+  now one item per keyword + reason, listing every backing page; (b) "Based
+  on" quotes were the reason's title line -> quote must now come from the
+  Explanation line, at least 5 words; (c) Vmaker's bare sign-up page added a
+  weak R009 item -> thin-page rule (below); (d) keywords with no own page
+  (video bitrate calculator) or where CursorClip already passed got "no
+  action" although CursorClip still isn't cited -> own page removed from
+  phase 4. (2026-12-18)
+- **Thin-page rule is Claude's default, not Tj's call yet.** A page with fewer
+  than 3 H2 sections (with a paragraph under them) can't count as passing a
+  section-based check (R009, R012, R023, R025, R026, R031, R036 - found from
+  the checks that read headings/first paragraphs). It is applied in phase 4
+  only; the step 5 check itself still passes them, so phase 3 can still
+  send R009 for Vmaker-style pages. Change `MIN_SECTIONS` if 3 is wrong.
   (2026-12-18)
-- **No own page for "video bitrate calculator"** in `data/own_pages.json`, so
-  its rows are "no action". (2026-12-18)
+- **Some phase 4 items will already be done on CursorClip's page.** That is
+  expected now: phase 5 filters them. (2026-12-18)
+- **Phase 5 (parked):** fetch the client's page (`fetch_own_site.py`, kept),
+  compare each phase 4 item: already done / needs edit / needs a new page, then
+  decide what to work on. `data/own_pages.json` stays for it. (2026-12-18)
+- **More LLM calls than v1.** No gap filter means more signals: about one call
+  per 3 distinct reasons per keyword. Check the count in `--dry-run` before a
+  real run. (2026-12-18)
+- **The verifier can't check wording claims in `why`.** It enforces a real
+  Explanation-line quote, allowed `where`, no rule ids, and numbers from the
+  input. The prompt forbids claims about CursorClip's page, but a sentence
+  without a number isn't matched to anything in code. (2026-12-18)
+- **The number rule may be strict.** Any number not in the input fails the
+  item, including harmless ones ("add 3 questions"). One retry is given.
+  (2026-12-18)
+- **Priority support counts every cited article page with a saved structure,**
+  including pages whose phase 3 reasoning FAILed or skipped. Google redirect
+  links and discussion sources are never counted. (2026-12-18)
+- **Site-level reasons (robots.txt, llms.txt, sitemap, rendered DOM) come back
+  "unknown"** on competitor pages too, so they never become signals.
+  (2026-12-18)
 - **Technical cross-site item (price/size wording everywhere) is out of this
-  version**: it has no competitor citation behind it. Off-site profile URLs in
-  `own_pages.json` are still all null. (2026-12-18)
+  version**: it has no competitor citation behind it. (2026-12-18)
 - **Discussion and backlink buckets are on hold** (on-page/technical only for
   now). Their rows show "bucket ... is on hold". (2026-12-18)
 - **`export_review_sheet.py` still calls the old phase 4 functions**
