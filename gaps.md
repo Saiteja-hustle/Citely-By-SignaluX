@@ -175,19 +175,22 @@ keyword per batch of up to 3 signals, rule-based verifier checked per item, one 
 
 ### Dec 19 review notes (Tj) - to fix later unless marked "planned"
 
-Decisions (planned, see plan in chat):
+Decisions (built 2026-12-19 on `phase4-action-items`; awaiting Tj's run):
 - **Technical reasons never P1.** "Technical" = site structure + technical
   AEO = R050 to R084 (35 reasons, not only the Technical AEO category).
   These cap at P3 whatever the page count; content reasons (R001 to R049)
   come first in any ordering. Reason: we do not yet know whether tags and
-  site-structure changes move the needle. (planned)
+  site-structure changes move the needle. (built: `TECHNICAL_REASONS`, `priority_from_count`)
 - **Same items on different source URLs (Tella: ScreenPal vs Puppydog).**
   Items are merged per keyword + reason, so two pages that pass the same
   check give both rows the same item. Planned: each row shows only items
-  unique to its page; shared items go into the keyword top 5. (planned)
+  unique to its page; shared items go into the keyword top 5. (built: "Scope"
+  column in action_items.csv; the per-row sheet view filters on it)
 - **Per-keyword top 5 on-page changes**, across all competitors and source
   URLs. Content items first, technical last. Each with task, where, why. The
-  per-row output stays as it is (apart from the unique-items change). (planned)
+  per-row output stays as it is (apart from the unique-items change). (built:
+  `keyword_top5.csv` + `.json`, no LLM call. A shared item ranked below 5
+  shows only in action_items.csv, not on any row or the top 5.)
 
 Gaps (not planned yet):
 - **One competitor, many days, many source URLs.** Today recurrence counts
@@ -217,6 +220,33 @@ Gaps (not planned yet):
   pick a weak or wrong line. Check which rows and why.
 - Not a gap (already solved): one source URL appearing under several competitor
   rows.
+
+### Dec 19: how sure are we that a reason is why a page was cited? (parked, needs analysis)
+
+- **Every item is a guess, not proof.** A reason becomes a signal when
+  phase 3 picked it for the row and the competitor page passes its check.
+  That says the page does the thing. It does not say the AI cited the page
+  because of it. A page can pass H2, canonical, date and schema checks at once,
+  and the real cause could be any of them, or none (brand strength, domain,
+  retrieval). Nothing in the pipeline separates cause from coincidence yet.
+- **Repeated items (H2 answers, last-updated date, listicle) across keywords.**
+  In the Dec 18 round 2, R009 (H2 answers), R002 (date) and R044 (listicle)
+  appear on 4 of 5 keywords. Likely reasons, not yet proven: (a) most pages
+  pass these checks, so they are always "cited pages do it"; (b) phase 3
+  retrieval keeps picking the same broad reasons; (c) no comparison with pages
+  that were NOT cited, so a common trait looks like a cause. Needs an analysis
+  of how often each reason passes on cited vs uncited pages before weighting.
+- **Idea: use the AI Overview text as evidence.** The generated answer text
+  shows what the AI actually quoted or paraphrased from each source (a table
+  row, an FAQ answer, a date, a short direct answer). Match that text to page
+  parts and to reasons. If the text lifts a table row, that supports the table
+  reason; if it lifts an FAQ answer, that supports schema/FAQ. This would turn
+  "the page has X" into "the AI used X". Depends on the gap "AI Overview text
+  is not captured" above.
+- **Idea: weighting.** Weight a reason by evidence, not by page count alone:
+  (1) text-match to the AI Overview, (2) cited vs uncited pages for the same
+  keyword, (3) repeat across days and keywords. Until then labels should say
+  "pattern seen on cited pages", not "reason it was cited".
 
 ## Research / corpus
 

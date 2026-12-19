@@ -20,7 +20,9 @@ Flow, per keyword of one day:
   3. Merge (code). One signal per keyword + reason, backed by every cited page
      that passes it. So one item per reason per keyword, not one per page.
   4. Priority (code, never the LLM). Distinct cited competitor pages for this
-     keyword passing the reason: 3+ -> P1, 2 -> P2, 1 -> P3.
+     keyword passing the reason: 3+ -> P1, 2 -> P2, 1 -> P3. Technical reasons
+     (site structure + technical AEO, R050-R084) are always P3: we don't yet
+     know whether tags and site structure move the needle (Tj, 2026-12-19).
   5. LLM (Haiku, forced tool). One call per keyword per batch of up to 3
      signals (highest priority first), so no signal is dropped. Prompt = data
      (Tj's examples, style only) + instruction + input (phase 1 context,
@@ -40,7 +42,16 @@ Usage:
   python3 draft_action_items.py --date 2026-12-18             # full run
   add --keyword "loom cheaper alternative" to limit, --show-prompt to print prompts
 
-Output: data/action_items/<date>/action_items.json and action_items.csv
+  7. Scope (code). Each item is "this page only" (one cited page backs it) or
+     "shared (N pages)". In a per-row view a row shows only its page-only
+     items; shared items show up in the keyword top 5.
+  8. Keyword top 5 (code, no LLM call). Per keyword, picked from the items
+     already written: content items first, then technical; within each group
+     by priority, then by the number of cited pages backing it. Fewer than 5
+     items -> the keyword shows what it has.
+
+Output: data/action_items/<date>/action_items.json + .csv,
+        keyword_top5.json + .csv
 """
 import argparse
 import csv
@@ -68,6 +79,15 @@ MAX_P3_PER_SIGNAL = 4    # phase 3 lines shown per signal in the prompt
 MIN_SECTIONS = 3         # thin-page rule: H2s with a paragraph under them
 ACTION_BUCKETS = {"article"}  # on-page/technical only; discussion + backlink on hold
 SITE_WIDE = "site-wide"
+TOP_N = 5                # keyword top picks
+TECH_FIRST, TECH_LAST = 50, 84  # R050-R084 = site structure + technical AEO -> always P3
+
+
+TECHNICAL_REASONS = {f"R{i:03d}" for i in range(TECH_FIRST, TECH_LAST + 1)}
+
+
+def is_technical(rid: str) -> bool:
+    return rid in TECHNICAL_REASONS
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
 
@@ -89,7 +109,7 @@ def _section_reasons() -> set[str]:
 SECTION_REASONS = _section_reasons()
 
 CSV_COLUMNS = ["Keyword", "Status", "Priority", "Task", "Where", "Why", "Based on",
-               "Pages backing it", "Competitors", "Source URLs", "Competitor page checks",
+               "Pages backing it", "Scope", "Competitors", "Source URLs", "Competitor page checks",
                "Verdict", "Notes"]
 
 
@@ -217,8 +237,14 @@ def count_support(rid: str, pages: dict) -> int:
     return sum(1 for pg in pages.values() if counts_as_pass(rid, pg))
 
 
-def priority_from_count(n: int) -> str:
+def priority_from_count(n: int, rid: str | None = None) -> str:
+    if rid and is_technical(rid):
+        return "P3"
     return "P1" if n >= 3 else "P2" if n == 2 else "P3"
+
+
+def scope_label(support: int) -> str:
+    return "this page only" if support <= 1 else f"shared ({support} pages)"
 
 
 def explanation_text(reason_text: str) -> str:
@@ -499,7 +525,7 @@ def build_jobs(date: str | None, keyword: str | None, labels: dict, chunks: dict
 
         for g in signals.values():
             g["support"] = count_support(g["id"], pages)
-            g["priority"] = priority_from_count(g["support"])
+            g["priority"] = priority_from_count(g["support"], g["id"])
         ordered = sorted(signals.values(), key=lambda g: (-g["support"], g["id"]))
         for i in range(0, len(ordered), MAX_ITEMS):
             jobs.append({"keyword": kw, "batch": i // MAX_ITEMS + 1, "signals": ordered[i:i + MAX_ITEMS],
@@ -513,7 +539,7 @@ def build_jobs(date: str | None, keyword: str | None, labels: dict, chunks: dict
 
 def _signal_cols(g: dict) -> dict:
     comps = list(dict.fromkeys(c for pg in g["pages"] for c in pg["competitors"]))
-    return {"Pages backing it": g["support"], "Competitors": ", ".join(comps),
+    return {"Pages backing it": g["support"], "Scope": scope_label(g["support"]), "Competitors": ", ".join(comps),
             "Source URLs": "\n".join(pg["url"] for pg in g["pages"]),
             "Competitor page checks": "\n".join(f"{pg['url']}: {_short(pg['finding'], 120)}" for pg in g["pages"])}
 
@@ -548,6 +574,34 @@ def no_action_row(r: dict) -> dict:
                                            "Notes": r["notes"]}
 
 
+TOP5_COLUMNS = ["Keyword", "Rank", "Priority", "Type", "Task", "Where", "Why", "Based on",
+                "Pages backing it", "Scope", "Competitors", "Source URLs"]
+_PRI = {"P1": 0, "P2": 1, "P3": 2}
+
+
+def keyword_top5(jobs: list[dict], n: int = TOP_N) -> list[dict]:
+    """Per keyword: the top n items already written (no LLM). Content before
+    technical; then priority; then cited pages backing it; then reason id."""
+    by_kw: dict[str, list[tuple]] = {}
+    for j in jobs:
+        by_cid = {g["chunk_id"]: g for g in j["signals"]}
+        for it in j.get("items") or []:
+            g = by_cid[it["based_on_chunk_id"]]
+            key = (is_technical(g["id"]), _PRI.get(it["priority"], 3), -g["support"], g["id"])
+            by_kw.setdefault(j["keyword"], []).append((key, it, g))
+    out = []
+    for kw in sorted(by_kw):
+        for rank, (_, it, g) in enumerate(sorted(by_kw[kw], key=lambda x: x[0])[:n], 1):
+            c = _signal_cols(g)
+            out.append({"Keyword": kw, "Rank": rank, "Priority": it["priority"],
+                        "Type": "technical" if is_technical(g["id"]) else "content",
+                        "Task": it["task"], "Where": it["where"], "Why": it["why"],
+                        "Based on": f"{g['heading']}: \"{it['cited_fact']}\"",
+                        "Pages backing it": c["Pages backing it"], "Scope": c["Scope"],
+                        "Competitors": c["Competitors"], "Source URLs": c["Source URLs"]})
+    return out
+
+
 def save(date_label: str, jobs: list[dict], no_action: list[dict]) -> Path:
     d = OUT_DIR / date_label
     d.mkdir(parents=True, exist_ok=True)
@@ -562,6 +616,12 @@ def save(date_label: str, jobs: list[dict], no_action: list[dict]) -> Path:
         w = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
         w.writeheader()
         w.writerows(rows)
+    top = keyword_top5(jobs)
+    (d / "keyword_top5.json").write_text(json.dumps(top, indent=2, ensure_ascii=False), encoding="utf-8")
+    with (d / "keyword_top5.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=TOP5_COLUMNS)
+        w.writeheader()
+        w.writerows(top)
     return d
 
 
@@ -603,7 +663,8 @@ def main() -> None:
         print(f"  {j['verdict'][:60]:60s} {len(j['items'])} item(s){'  [retried]' if j['retried'] else ''}  "
               f"[{j['keyword']}] batch {j['batch']}")
     d = save(args.date or "latest", jobs, no_action)
-    print(f"\n{calls} LLM call(s). Saved {d.relative_to(BASE_DIR)}/action_items.csv and .json")
+    print(f"\n{calls} LLM call(s). Saved {d.relative_to(BASE_DIR)}/action_items.csv + .json "
+          f"and keyword_top5.csv + .json")
 
 
 if __name__ == "__main__":

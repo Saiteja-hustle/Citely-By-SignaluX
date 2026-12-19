@@ -177,5 +177,42 @@ check("action row first, P1, with Based on + backing pages", rows[0]["Status"] =
 check("one action row per signal (no duplicates per page)", sum(r["Status"] == "action" for r in rows) == 1)
 check("failed signal shown with its failure reason, not hidden", any(r["Status"] == "no action" and r["Based on"] and "8317" in r["Notes"] for r in rows))
 check("every no-action row has a reason", all(r["Notes"] for r in rows if r["Status"] == "no action"))
+check("scope column: shared item backed by 3 pages", rows[0]["Scope"] == "shared (3 pages)")
+check("scope label: 1 page -> this page only", dai.scope_label(1) == "this page only" and dai.scope_label(2) == "shared (2 pages)")
+top = list(csv.DictReader((d / "keyword_top5.csv").open(encoding="utf-8")))
+check("keyword_top5.csv saved with its columns", list(top[0].keys()) == dai.TOP5_COLUMNS and (d / "keyword_top5.json").exists())
+check("top 5 lists only written items (1 here, fewer than 5 is fine)", len(top) == 1 and top[0]["Rank"] == "1")
+
+# --- technical reasons never P1 (R050-R084 = site structure + technical AEO)
+check("technical range is R050-R084 (35 reasons)", len(dai.TECHNICAL_REASONS) == 35
+      and dai.is_technical("R050") and dai.is_technical("R084") and not dai.is_technical("R049"))
+check("canonical R056 with 4 pages -> P3", dai.priority_from_count(4, "R056") == "P3")
+check("content reason R009 with 4 pages -> P1", dai.priority_from_count(4, "R009") == "P1")
+check("technical with 1 page -> P3", dai.priority_from_count(1, "R076") == "P3")
+
+# --- keyword top 5 ordering and cap (no LLM)
+def sig(rid, support):
+    pri = dai.priority_from_count(support, rid)
+    return {"id": rid, "chunk_id": "c-" + rid, "heading": rid + ". h", "support": support, "priority": pri,
+            "pages": [{"url": f"https://p{i}.example/", "competitors": [f"C{i}"], "finding": "pass"} for i in range(support)]}
+def it(g):
+    return {"based_on_chunk_id": g["chunk_id"], "priority": g["priority"], "task": "Do " + g["id"],
+            "where": dai.where_for("kw"), "why": "x. y.", "cited_fact": "q"}
+S = [sig("R056", 4), sig("R002", 4), sig("R076", 3), sig("R028", 1), sig("R044", 2), sig("R009", 3), sig("R016", 1)]
+jobs5 = [{"keyword": "kw", "signals": S[:3], "items": [it(g) for g in S[:3]]},
+         {"keyword": "kw", "signals": S[3:], "items": [it(g) for g in S[3:]]},
+         {"keyword": "other", "signals": [S[0]], "items": [it(S[0])]}]
+t5 = dai.keyword_top5(jobs5)
+kw5 = [r for r in t5 if r["Keyword"] == "kw"]
+check("top 5 capped at 5 per keyword", len(kw5) == 5 and [r["Rank"] for r in kw5] == [1, 2, 3, 4, 5])
+check("content first by priority then pages: R002(4), R009(3), R044(2), then R016/R028 (1 page)",
+      [r["Task"] for r in kw5] == ["Do R002", "Do R009", "Do R044", "Do R016", "Do R028"])
+check("technical never above content (both technical pushed out of a 5-content keyword)",
+      all(r["Type"] == "content" for r in kw5))
+kwo = [r for r in t5 if r["Keyword"] == "other"]
+check("keyword with fewer than 5 items shows what it has", len(kwo) == 1 and kwo[0]["Type"] == "technical")
+mixed = dai.keyword_top5([{"keyword": "m", "signals": [S[0], S[3]], "items": [it(S[0]), it(S[3])]}])
+check("technical after content even with more pages (R056 4 pages after R028 1 page)",
+      [r["Task"] for r in mixed] == ["Do R028", "Do R056"] and mixed[1]["Priority"] == "P3")
 
 print(f"\n{fails} failed"); sys.exit(1 if fails else 0)
