@@ -37,11 +37,21 @@ a record of what used to be broken.
   crawl, PageSpeed/CrUX, query text. They must return "unknown", never a
   guess. About 36 need only the raw HTML (not yet mapped one by one to
   `fetch_structure.py` fields). (2026-12-17)
-- **`draft_reasoning.py` still picks reasons by embedding top-K.** The agreed
-  design is to run every reason's Check on page against each fetched page
-  (step 5), then have the LLM write 2-3 plain lines from the checks that fired
-  (step 6). Until then, retrieval still works but is not the design. Re-run
-  `embed_corpus.py` on the Mac first. (2026-12-17)
+- **Step 5 (`checks_v1.py`, `run_checks.py`): 39 of 60 rule/mixed checks have code; 21 are
+  "unknown"** because the data is not fetched (robots.txt, llms.txt, response
+  headers, rendered DOM, site crawl, PageSpeed). Of the 39, R014 and R017 always
+  return unknown (footer / Organization name and per-sentence links are not
+  extracted), and R006 is unknown on product pages (Offer prices not extracted).
+  R019 (YMYL) and R055 (category page) return n/a: there is no detector for either.
+  (2026-12-17)
+- **Step 5 thresholds that are Claude's choice, not the catalogue's:** R069/R082
+  pass at 100+ words of raw main text; R009 passes when more than half of H2s
+  open with 40 words or fewer; R012 uses literal word overlap with the query,
+  ignoring generic words (best, alternative, top...); R032 page types come from
+  URL and H1 patterns. Tj has not reviewed these. (2026-12-17)
+- **Contrast ranking only counts reasons whose catalogue Direction starts with
+  "helps".** Free-text directions such as "mild help (accessibility/agent)" (R080)
+  are skipped as causes, as are "conflicting" and "no effect". (2026-12-17)
 - **Some reason texts say "above" or "below"** (about 48), which dangle once
   each reason is its own chunk. Left as written in the catalogue. (2026-12-17)
 - **Embedding precision within a topic bucket is rough.** `all-MiniLM-L6-v2`
@@ -61,6 +71,35 @@ a record of what used to be broken.
   `youtube-transcript-api` or similar) added to `fetch_page.py` for YouTube
   URLs specifically. (2026-12-15, found while reviewing the full 82-row
   `--all` run)
+
+- **Dec 18 first real step 6 run: 6 of 21 Haiku answers FAILed the verifier**
+  (best screen recorder for mac: Screen Studio, Setapp; loom cheaper
+  alternative: Tella; tella alternative: ScreenPal, Camtasia; video bitrate
+  calculator: dr-lex). `verify()` was right each time. Four quoted the page text
+  or the "what the check found" line instead of the reason text (e.g. Tella's own
+  tagline, `query_intent: commercial`); two shortened the reason wording
+  (`dateModified in JSON-LD` vs `dateModified in Article JSON-LD`). Fix built:
+  explicit QUOTE RULE and labelled REASON TEXT in the prompt, plus one retry that
+  tells the model what was wrong; a saved FAIL is now re-run next time. Not yet
+  proven on a real run. Check the retry rate after the re-run. (2026-12-18)
+- **R009 passes with almost no evidence on tiny pages, and step 6 still sends it
+  as a cause.** Vmaker (a bare "Register" sign-up screen, no H2s), OpenScreen
+  (1 of 1 H2) and Borumi (one H2) all got R009 ("concise direct answers") as the
+  reason. The Vmaker answer even admits it "passes only vacuously", yet it is
+  shown as a PASS row. Likely fix is a minimum-sections rule in the step 5 check
+  (or in the cause-usable gate) so a one-H2 page can't count as a pass. Needs
+  Tj's call on the threshold. (2026-12-18)
+- **Nothing checks the factual claims inside `my_read`, only the quote.**
+  `verify()` proves `cited_fact` is real reason text. It does not prove that what
+  `my_read` says about the page is true. Example to spot-check: the Setapp row
+  says Setapp's own article picks CleanShot X as "best overall", plus "last
+  updated" dates on TechRadar and Setapp. Those came from the fetched page text
+  but weren't verified by hand. Until a rule-based check exists (for example,
+  numbers and dates in `my_read` must appear in the page text), Tj verifies these
+  rows in the sheet before anything goes out. (2026-12-18)
+- **"Used Chunk IDs" column is blank in the "December 18th run" sheet tab.** The
+  print command used to read the saved files didn't include `used_chunk_ids`.
+  Fill from `data/reasoning/` on the next pass. (2026-12-18)
 
 ## Phase 4 — draft_action_items.py (action items)
 
@@ -90,8 +129,76 @@ a record of what used to be broken.
   a JS/login wall. Unknown whether it holds anything not already covered in
   source-of-truth. (2026-12-10 day log, still open)
 
+- **`data/checks/` now holds two unrelated file shapes.** `check_citations.py`
+  (phase 2) writes `prompt<N>_<date>.json`; `run_checks.py` (step 5) writes
+  `<sha256-of-url>.json` in the same directory. No actual filename collision
+  (different naming schemes) and `draft_reasoning.py`'s row-listing glob
+  already skips the url-hash files harmlessly (no `keyword` key), but worth a
+  rename later if it gets confusing. (2026-12-18)
+
+- **Step 6 does not run judgment checks yet.** The design says judgment
+  reasons (status `needs_llm`, e.g. R008, R015, R018) go to the LLM with only
+  that reason's chunk. `draft_reasoning.py` currently uses only reasons that
+  PASSED in code, so judgment-only reasons can never be a cause. (2026-12-18)
+- **Ranking rule 3 is not built.** The proposed ranking says a cause the
+  competitor passes and CursorClip fails should rank higher. Step 6 ranks by
+  Confidence only; the contrast logic exists in `run_checks.py` but is not
+  wired in. Needs Tj's call. (2026-12-18)
+- **Google redirect links (`google.com/goto?url=...`) are never resolved.**
+  Step 6 answers these "I don't know" without a fetch, because checking
+  Google's redirect page would describe Google, not the competitor. The real
+  URL is still unknown (affects Tella, ScreenKite, Setapp, Capptivo rows in
+  the Dec 17 run). (2026-12-18)
+- **`locked.md` still says `TOP_K = 8`**, which no longer exists: step 6
+  selects reasons by checks that passed, not by top-K similarity. Tj's file,
+  not edited. (2026-12-18)
+
 ## Resolved
 
+- ~~Rubric WHY bar sat in `allowed_ids`, so the model could cite it~~ (conflicted
+  with the locked "rubric is never citeable" rule) — step 6 shows it as a
+  writing instruction only; the verifier rejects any citation of it. (2026-12-18)
+- ~~`verify()` false FAILs when the model dropped the `source-of-truth-v3::`
+  prefix~~ — the tool schema now restricts `cited_chunk_id` and
+  `used_chunk_ids` to the exact chunk ids shown (JSON-schema enum), so a
+  shortened id can't be returned. `verify()` itself unchanged. (2026-12-18)
+- ~~`--all` mixed every day's check files and reused old saved reasoning~~ —
+  it read every `prompt*_*.json` (Dec 15 + 17 + 18 rows together) and skipped
+  any row with a saved file, so old embedding-era reasoning would have been
+  reused; `--refresh` only re-fetched pages despite the docstring. Now: newest
+  file per prompt (or `--date`), records stamped `pipeline: step6-checks-v1`
+  and re-run when the pipeline or URL differs, `--refresh` re-runs too.
+  (2026-12-18)
+- ~~Step 5 branch was missing the five step-4 fixes~~ — cherry-picked from
+  the remote `step4-fetch-structure` branch (3b37c4e 6256992 401eb6b 2216388
+  1c540d2). Without them `checks_v1.py` silently got no `text` and no
+  `visible_text_dates`. (2026-12-18)
+
+- ~~Bucket classification (article/discussion/backlink) silently broke for the
+  v3 catalogue~~ — `classify_citation.classify()` read a leading "1."/"2."/"3."
+  off a chunk's heading to vote on its bucket; `source-of-truth/v3.md`'s
+  headings are "R001.", "R002." etc, so that vote had returned "unknown" for
+  every row since the Dec 17 SOT replacement, except the direct Reddit/YouTube
+  source-type shortcut (matches what the Dec 15/17 review sheet's Bucket
+  column already showed). Fixed in `bucket_for_chunk()`: falls back to each
+  v3 reason chunk's own `category` field (new `CATEGORY_TO_BUCKET` dict) when
+  the heading has no leading number - all five v3 categories map to
+  "article", since the catalogue has no discussion- or backlink-pillar
+  reasons (see the entry above on off-page causes); the direct source_type
+  shortcut still catches discussion citations. Verified against all 84 real
+  reason chunks: 0 matched the old regex, 84/84 now resolve a bucket.
+  `draft_reasoning.py`'s `resolve_bucket()` (step 6) already had its own
+  workaround and didn't need touching. (2026-12-18)
+- ~~`draft_reasoning.py` picked reasons by embedding top-K similarity search~~
+  — step 6: replaced with a deterministic pick from step 5's own check
+  results - only reasons whose "Check on page" actually PASSED on the cited
+  page, ranked the same way `run_checks.py`'s `contrast()` ranks cause
+  candidates (usable-as-cause first, then confidence), top 2-3 sent to the
+  LLM, every passing reason logged in the saved record. `corpus_index.json` /
+  `embed_corpus.py` / `SentenceTransformer` are no longer needed anywhere in
+  this file. `verify()` (step 7) is unchanged - cited_fact is still checked as
+  a real substring of the reason's text, pulled from `data/corpus_chunks.json`
+  by chunk_id, same as before. (2026-12-18)
 - ~~Theory A1 (self-contained claim unit) had no direct AEO-study confirmation~~ (and X2, which inherited it) — moot: the Theory-based source of truth was replaced by the 84-reason catalogue (`source-of-truth/v3.md`) on 2026-12-17, so A1 and X2 no longer exist. The same caution (an inferred mechanism standing in for a tested one) now lives in each reason's own Confidence and Evidence lines.
 - ~~`task_text()` never reads Why, outputs the same bucket-label line
   regardless of keyword/competitor~~ — fixed by `draft_task()`, which drafts
