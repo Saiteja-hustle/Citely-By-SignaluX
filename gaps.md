@@ -173,6 +173,51 @@ keyword per batch of up to 3 signals, rule-based verifier checked per item, one 
   rewritten (PR1). Flagged in that PR's body, never answered: does any of
   that need to be preserved somewhere?
 
+### Dec 19 review notes (Tj) - to fix later unless marked "planned"
+
+Decisions (planned, see plan in chat):
+- **Technical reasons never P1.** "Technical" = site structure + technical
+  AEO = R050 to R084 (35 reasons, not only the Technical AEO category).
+  These cap at P3 whatever the page count; content reasons (R001 to R049)
+  come first in any ordering. Reason: we do not yet know whether tags and
+  site-structure changes move the needle. (planned)
+- **Same items on different source URLs (Tella: ScreenPal vs Puppydog).**
+  Items are merged per keyword + reason, so two pages that pass the same
+  check give both rows the same item. Planned: each row shows only items
+  unique to its page; shared items go into the keyword top 5. (planned)
+- **Per-keyword top 5 on-page changes**, across all competitors and source
+  URLs. Content items first, technical last. Each with task, where, why. The
+  per-row output stays as it is (apart from the unique-items change). (planned)
+
+Gaps (not planned yet):
+- **One competitor, many days, many source URLs.** Today recurrence counts
+  the competitor only. Needed: a column that keeps every source URL the
+  competitor was cited with, with recurrence per URL (for example Borumi: 4
+  URLs over 4 weeks, one URL cited 2 to 3 times).
+- **Source types still "Unknown"** on some rows. Find out why and fix.
+- **AI Overview text is not captured.** We keep the competitor name and
+  source URL, not the generated text the citation sits in. That text is
+  likely the strongest hint for why it was cited (for example an FAQ
+  schema answer). Capture it word for word.
+- **YouTube video behind a Google redirect link** shows as a vendor
+  blog or unknown. Needs checking (see the Google redirect gap above).
+- **One source URL cited for 2 or 3 keywords:** reasons should be written
+  once per source URL, not once per keyword. Decide how to write it.
+- **Directories and backlink-only sites (Product Hunt, TechJockey type).**
+  Their whole job is listing products, so no article or H2 advice applies.
+  Need a judge (LLM or rule) that labels the page a directory and says "get
+  listed / get a backlink" instead.
+- **Competitor's own listicle (Puppydog wrote 10 Screen Studio alternatives).**
+  The action for us is "write our own article for that keyword", and
+  "get a backlink from them". Needs a page-type label and an edge-case rule.
+- **Two competitors cited for the same reason** get the same solution; check
+  the merge handles it, and whether it should be one item.
+- **`cited_fact` is sometimes not a real quote** for some competitors. The
+  verifier checks quotes against the reason text, but the model can still
+  pick a weak or wrong line. Check which rows and why.
+- Not a gap (already solved): one source URL appearing under several competitor
+  rows.
+
 ## Research / corpus
 
 - **The Notion doc Tj linked early on still hasn't been read** — blocked on
