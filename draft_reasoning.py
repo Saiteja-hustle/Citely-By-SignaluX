@@ -60,6 +60,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -89,6 +90,7 @@ CONF_RANK = {"High": 0, "Medium-High": 1, "Medium": 2, "Low-Medium": 3, "Low": 4
 CHECK_FILE_RE = re.compile(r"^prompt(\d+)_(\d{4}-\d{2}-\d{2})\.json$")
 RULE_ID_RE = re.compile(r"\bR\d{3}\b")
 IDK = "I don't know"
+VERSIONS = {"rubric_version": None, "source_version": None}  # set by load_chunks()
 
 PLATFORM_TERMS = [
     "reddit", "youtube", "quora", "microsoft community",
@@ -195,6 +197,7 @@ def save_reasoning(row: dict, out: dict) -> Path:
     record = {
         "pipeline": PIPELINE,
         "model": DRAFT_MODEL if out["llm_called"] else None,
+        **VERSIONS,
         "competitor": row["competitor"],
         "keyword": row["keyword"],
         "source_type": row.get("source_type"),
@@ -226,7 +229,20 @@ def load_chunks() -> dict:
     """chunk_id -> chunk, from chunk_corpus.py's output (no embeddings needed)."""
     if not CHUNKS_FILE.exists():
         raise SystemExit(f"Missing {CHUNKS_FILE}. Run chunk_corpus.py first.")
-    return {c["chunk_id"]: c for c in json.loads(CHUNKS_FILE.read_text(encoding="utf-8"))}
+    chunks = {c["chunk_id"]: c for c in json.loads(CHUNKS_FILE.read_text(encoding="utf-8"))}
+    VERSIONS["rubric_version"] = version_of(chunks, "rubric-")
+    VERSIONS["source_version"] = version_of(chunks, "source-of-truth-")
+    return chunks
+
+
+def version_of(chunks_by_id: dict, prefix: str) -> str | None:
+    """"rubric-v1@1a2b3c4d": the file's version name plus a fingerprint of the
+    text actually loaded, so an edit without a rename still shows up."""
+    ids = sorted(cid for cid in chunks_by_id if cid.startswith(prefix))
+    if not ids:
+        return None
+    text = "\n".join(cid + "\n" + chunks_by_id[cid]["text"] for cid in ids)
+    return f"{ids[0].split('::')[0]}@{hashlib.sha256(text.encode('utf-8')).hexdigest()[:8]}"
 
 
 def reason_chunks_by_reason_id(chunks_by_id: dict) -> dict:
