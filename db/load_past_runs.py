@@ -97,7 +97,8 @@ def collect():
                    "model", "pipeline", "verdict", "notes")
         row.update(pick(result, "grounded", "cited_fact", "cited_chunk_id", "used_chunk_ids", "my_read"))
         row.update({"passed_reasons": r.get("all_passed_reasons"), "created_at": None,
-                    "rubric_version": None, "source_version": None})
+                    "rubric_version": r.get("rubric_version"),  # empty for runs before this was recorded
+                    "source_version": r.get("source_version")})
         reasoning.append((r["check_file"], r["competitor"], row))
 
     folder = DATA / "action_items" / ACTION_DATE
