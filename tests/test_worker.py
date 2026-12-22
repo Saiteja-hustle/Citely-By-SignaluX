@@ -29,11 +29,33 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+import socket  # noqa: E402
+
 import requests  # noqa: E402
+
+# No network, ever: any attempt to open a connection fails the test (counted below).
+network_attempts = []
+
+
+def _no_network(*a, **k):
+    network_attempts.append(a[1:] if a else k)
+    raise OSError("network blocked in tests/test_worker.py")
+
+
+socket.socket.connect = _no_network
+socket.socket.connect_ex = _no_network
+socket.create_connection = _no_network
+
+# No real keys, ever: drop any already set, and never read .env or db/supabase.env
+# (a machine with a real key in .env must not change what the tests see).
+for name in ("ANTHROPIC_API_KEY", "DATAFORSEO_AUTH_B64", "DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD",
+             "SUPABASE_URL", "SUPABASE_SECRET_KEY"):
+    os.environ.pop(name, None)
 
 import worker as W  # noqa: E402
 
 C, L = W.C, W.L
+C.load_env = lambda path: None
 TMP = Path(tempfile.mkdtemp())
 W.WORKER_DATA = TMP / "worker"  # never write into the real data/ folder
 
@@ -460,6 +482,11 @@ check("reasoning only refuses while a check is queued or running for the report"
 
 out, code = run_main(FakeDB(seeded()), "--report", "1")
 check("--report without --reasoning-only is refused", code and "together with --reasoning-only" in code)
+
+check("no network connection was attempted by any test", not network_attempts)
+check("no real key was loaded (all keys were fakes set by this test)",
+      os.environ.get("ANTHROPIC_API_KEY") == "test-not-a-real-key" and not os.environ.get("SUPABASE_SECRET_KEY")
+      and not os.environ.get("DATAFORSEO_AUTH_B64") and not os.environ.get("DATAFORSEO_LOGIN"))
 
 print(f"\n{'ALL PASSED' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)
