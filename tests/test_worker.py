@@ -12,11 +12,15 @@ reasoning, ai + list are merged, at most 5 per keyword ranked like the Citations
 tab, a failed page fetch saves "I don't know", a failed quote saves its FAIL
 verdict, an LLM error saves nothing for that competitor, and the run still ends
 done with the phase 2 rows untouched. Rows are only added, never changed.
+--reasoning-only cases: latest saved check only, no DataForSEO call, no run row,
+competitors that already have reasoning are skipped, --dry-run lists the exact
+competitors and spends nothing, refused while a check is running for the report.
 """
 import contextlib
 import copy
 import io
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -360,6 +364,102 @@ check("--dry-run: nothing changed, no paid call", only_added(db) and not any(m !
       and not citation_calls and not fetched and not llm_calls)
 check("--dry-run prints the reasoning upper bound (3 keywords: 15 fetches, 30 LLM calls)",
       "up to 15 page fetch(es) and up to 30 LLM call(s)" in out)
+
+# ================================================================ --reasoning-only
+
+def seeded():
+    """Saved checks, no new run: keyword 11 has an older and a latest check, keyword 12 a latest
+    check, keyword 13 none. VendorA ('list' mention) and Golf already have reasoning."""
+    t = base_tables()
+    t["run"] = [{"id": 40, "report_id": 1, "status": "done", "requested_at": "2026-12-21T09:00:00+00:00"}]
+    t["checks"] += [{"id": 950, "keyword_id": 11, "checked_at": "2026-12-20T10:00:00+00:00"},
+                    {"id": 951, "keyword_id": 11, "checked_at": "2026-12-21T10:00:00+00:00"},
+                    {"id": 952, "keyword_id": 12, "checked_at": "2026-12-21T10:00:00+00:00"}]
+    mid = 9500
+    def add(check_id, ms, found_by):
+        nonlocal mid
+        for m in ms:
+            mid += 1
+            t["competitor_mention"].append({**m, "id": mid, "check_id": check_id, "found_by": found_by})
+    add(950, [mention("OldOnly", "https://old-only.example/post", "vendor_blog")], "ai")
+    add(951, AI_KW1, "ai")
+    add(951, LIST_KW1, "list")
+    add(952, AI_KW2, "ai")
+    by = {(m["check_id"], m["name"], m["found_by"]): m["id"] for m in t["competitor_mention"]}
+    t["reasoning"] = [{"id": 7001, "competitor_mention_id": by[(951, "vendora", "list")], "verdict": "PASS"},
+                      {"id": 7002, "competitor_mention_id": by[(952, "Golf", "ai")], "verdict": "PASS"}]
+    return t
+
+
+def run_main(db, *args):
+    W.L.make_api = lambda stop_on_error=True: db
+    sys.argv = ["worker.py", *args]
+    buf = io.StringIO()
+    code = None
+    with contextlib.redirect_stdout(buf):
+        try:
+            W.main()
+        except SystemExit as e:
+            code = str(e)
+    return buf.getvalue(), code
+
+
+db = FakeDB(seeded())
+citation_calls.clear(); fetched.clear(); llm_calls.clear()
+out, code = run_main(db, "--reasoning-only", "--dry-run")
+check("reasoning only: more than one report and no --report -> stops, lists reports",
+      code and "--report" in code and "1 (MyBrand)" in code and all(m == "GET" for m, _ in db.log))
+
+db = FakeDB(seeded())
+out, code = run_main(db, "--reasoning-only", "--report", "1", "--dry-run")
+print(out)
+check("reasoning only --dry-run: nothing changed, no paid call, no fetch",
+      code is None and all(m == "GET" for m, _ in db.log) and not citation_calls and not fetched and not llm_calls)
+todo = [l for l in out.splitlines() if l.strip().startswith("to do")]
+check("dry run lists the exact competitors: latest check only, vendor blog only, top 5, minus done",
+      [l.split("/")[1].split()[0] for l in todo] == ["BadQuote", "BrokenCo", "LLMDown", "Echo", "Foxtrot", "Alpha", "Bravo"])
+check("dry run skips VendorA (reasoning on its 'list' mention) and Golf",
+      "skip (already has reasoning)  'screen recorder' / VendorA" in out
+      and "skip (already has reasoning)  'seven vendors' / Golf" in out and "OldOnly" not in out)
+check("dry run prints exact counts: 7 competitors, 7 fetches, up to 14 LLM calls",
+      "Reasons: 7 eligible competitor(s)" in out and "7 page fetch(es)" in out and "up to 14 LLM call(s)" in out)
+check("a prompt with no saved check is skipped", "'no overview': not checked yet, skipped." in out)
+
+before_runs = copy.deepcopy(db.t["run"])
+n_checks, n_mentions = len(db.t["checks"]), len(db.t["competitor_mention"])
+os.environ.pop("ANTHROPIC_API_KEY", None)
+out, code = run_main(db, "--reasoning-only", "--report", "1")
+check("reasoning only stops before any work when ANTHROPIC_API_KEY is missing",
+      code and "ANTHROPIC_API_KEY" in code and not fetched and all(m == "GET" for m, _ in db.log))
+os.environ["ANTHROPIC_API_KEY"] = "test-not-a-real-key"  # the fake client never sends it
+out, code = run_main(db, "--reasoning-only", "--report", "1")
+print(out)
+new_r = [r for r in db.t["reasoning"] if r["id"] > 10_000]
+mid_name = {m["id"]: m["name"] for m in db.t["competitor_mention"]}
+check("reasoning only: 6 rows added (LLMDown's error saves nothing), none for done competitors",
+      sorted(mid_name[r["competitor_mention_id"]] for r in new_r)
+      == ["Alpha", "BadQuote", "Bravo", "BrokenCo", "Echo", "Foxtrot"])
+check("reasoning only: no DataForSEO call, no run row added or changed, no checks or mentions added",
+      not citation_calls and db.t["run"] == before_runs
+      and len(db.t["checks"]) == n_checks and len(db.t["competitor_mention"]) == n_mentions)
+check("reasoning only: rows only added, never changed", all(m in ("GET", "POST") for m, _ in db.log)
+      and {t for m, t in db.log if m == "POST"} <= {"page", "page_structure", "competitor_page_check", "reasoning"})
+check("reasoning only: the LLM error is printed and it still finishes",
+      "PROBLEM 'screen recorder' / LLMDown" in out and "Reasoning only: done." in out)
+
+out, code = run_main(db, "--reasoning-only", "--report", "1", "--dry-run")
+check("run it again: only LLMDown is left to do",
+      [l.split("/")[1].split()[0] for l in out.splitlines() if l.strip().startswith("to do")] == ["LLMDown"])
+
+db = FakeDB(seeded())
+db.t["run"].append({"id": 41, "report_id": 1, "status": "running", "requested_at": "x"})
+fetched.clear()
+out, code = run_main(db, "--reasoning-only", "--report", "1")
+check("reasoning only refuses while a check is queued or running for the report",
+      code and "queued or running" in code and all(m == "GET" for m, _ in db.log) and not fetched)
+
+out, code = run_main(FakeDB(seeded()), "--report", "1")
+check("--report without --reasoning-only is refused", code and "together with --reasoning-only" in code)
 
 print(f"\n{'ALL PASSED' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

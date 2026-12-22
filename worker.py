@@ -3,6 +3,10 @@
 
   python3 worker.py            keeps running: picks up queued runs and checks them
   python3 worker.py --dry-run  shows what the oldest queued run would cost, then stops
+  python3 worker.py --reasoning-only [--report N] [--dry-run]
+      only the reasoning step, on the latest saved check of each tracked prompt of one
+      report: no DataForSEO call, no run row. Competitors that already have a reasoning
+      row are skipped. --report is needed only when the database has more than one report.
 
 The app and this worker only talk through Supabase:
   1. "Check now" in the app adds a row to run with status queued.
@@ -162,6 +166,8 @@ def eligible_competitors(api, keyword_id: int, check_id: int) -> list[dict]:
             picked[key] = m
     if not picked:
         return []
+    for key, m in picked.items():  # every mention of this competitor in this check (ai and list)
+        m["_ids"] = [x["id"] for x in mentions if competitor_key(x["name"]) == key]
 
     checks = fetch_chunked(api, "checks", "id,checked_at", "keyword_id", [keyword_id])
     day_of = {c["id"]: utc_date(c["checked_at"]) for c in checks}
@@ -226,17 +232,20 @@ def explain_one(api, R, keyword_id: int, keyword: str, m: dict) -> dict:
     return {"llm": (1 + int(bool(out.get("retried")))) if out["llm_called"] else 0}
 
 
-def run_reasoning(api, new_checks: list[tuple[dict, int]]) -> None:
-    """Phase 3 step. Never raises: every problem is printed and the run still ends done."""
-    try:
-        R = load_reasoner()
-        plan = []
-        for kw, check_id in new_checks:
-            for m in eligible_competitors(api, kw["id"], check_id):
-                plan.append((kw, m))
-    except (Exception, SystemExit) as e:
-        print(f"  Reasons: skipped, could not start: {short(e)}")
-        return
+def plan_reasoning(api, new_checks: list[tuple[dict, int]], skip_done: bool) -> tuple[list, list]:
+    """(to do, already done): the eligible competitors of these checks, at most 5 per keyword.
+    With skip_done, a competitor whose mention (ai or list) already has a reasoning row is set aside."""
+    plan = [(kw, m) for kw, check_id in new_checks for m in eligible_competitors(api, kw["id"], check_id)]
+    if not skip_done or not plan:
+        return plan, []
+    ids = [i for _, m in plan for i in m["_ids"]]
+    have = {r["competitor_mention_id"] for r in
+            fetch_chunked(api, "reasoning", "id,competitor_mention_id", "competitor_mention_id", ids)}
+    done = [(kw, m) for kw, m in plan if have & set(m["_ids"])]
+    return [(kw, m) for kw, m in plan if not have & set(m["_ids"])], done
+
+
+def print_reasoning_plan(R, plan: list) -> None:
     DR = R["DR"]
     fetches = sum(DR.skip_reason_before_fetch(reason_row_for(R, kw["keyword"], m),
                                               DR.resolve_bucket(m["source_type"])) is None
@@ -244,6 +253,9 @@ def run_reasoning(api, new_checks: list[tuple[dict, int]]) -> None:
     print(f"  Reasons: {len(plan)} eligible competitor(s) (vendor blog pages, at most "
           f"{MAX_REASONS_PER_KEYWORD} per keyword), {fetches} page fetch(es), "
           f"up to {2 * fetches} LLM call(s) (1 each, plus 1 retry only if a quote fails).")
+
+
+def explain_all(api, R, plan: list) -> None:
     n_llm = n_saved = n_problems = 0
     for kw, m in plan:
         try:
@@ -254,6 +266,67 @@ def run_reasoning(api, new_checks: list[tuple[dict, int]]) -> None:
             print(f"    PROBLEM {kw['keyword']!r} / {m['name']}: {short(e)}. Nothing saved for it.")
     print(f"  Reasons: {n_saved} saved, {n_problems} problem(s), {n_llm} LLM call(s) counted "
           f"(a call that errored is not counted).")
+
+
+def run_reasoning(api, new_checks: list[tuple[dict, int]]) -> None:
+    """Phase 3 step of Check now. Never raises: every problem is printed and the run still ends done."""
+    try:
+        R = load_reasoner()
+        plan, _ = plan_reasoning(api, new_checks, skip_done=False)
+    except (Exception, SystemExit) as e:
+        print(f"  Reasons: skipped, could not start: {short(e)}")
+        return
+    print_reasoning_plan(R, plan)
+    explain_all(api, R, plan)
+
+
+def pick_report(api, report_id: int | None) -> dict:
+    if report_id is not None:
+        return load_report(api, report_id)
+    reports = api("GET", "report", "?select=id,brand_name,competitors&order=id").json()
+    if len(reports) == 1:
+        return reports[0]
+    names = ", ".join(f"{r['id']} ({r['brand_name']})" for r in reports) or "none"
+    sys.exit(f"Reports in the database: {names}. Add --report <id> to choose one. Nothing was done.")
+
+
+def reasoning_only(api, report_id: int | None, dry_run: bool) -> None:
+    """Only the reasoning step, on the latest saved check of each tracked prompt. No DataForSEO
+    call, no run row, only adds rows. Competitors that already have reasoning are skipped."""
+    report = pick_report(api, report_id)
+    tag = "Dry run, reasoning only" if dry_run else "Reasoning only"
+    print(f"{tag}: report {report['id']} ({report['brand_name']}). No DataForSEO call, no run row.")
+    busy = api("GET", "run", f"?select=id&report_id=eq.{report['id']}&status=in.(queued,running)").json()
+    if busy:
+        sys.exit("A check is queued or running for this report. Try again when it is done. Nothing was done.")
+    latest = []
+    for kw in tracked_keywords(api, report["id"]):
+        rows = api("GET", "checks", f"?select=id,checked_at&keyword_id=eq.{kw['id']}"
+                                    "&order=checked_at.desc,id.desc&limit=1").json()
+        if rows:
+            latest.append((kw, rows[0]["id"]))
+        else:
+            print(f"  {kw['keyword']!r}: not checked yet, skipped.")
+    if not latest:
+        print("  No saved checks. Nothing to do.")
+        return
+    R = load_reasoner()
+    plan, done = plan_reasoning(api, latest, skip_done=True)
+    for kw, m in done:
+        print(f"  skip (already has reasoning)  {kw['keyword']!r} / {m['name']}")
+    for kw, m in plan:
+        print(f"  to do  {kw['keyword']!r} / {m['name']}  {m['source_url']}")
+    print_reasoning_plan(R, plan)
+    if dry_run:
+        print("Dry run: nothing was changed and no paid call was made.")
+        return
+    if not plan:
+        print("  Nothing to do.")
+        return
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        sys.exit("Missing settings: ANTHROPIC_API_KEY. Add it to .env. Nothing was run.")
+    explain_all(api, R, plan)
+    print("Reasoning only: done.")
 
 
 # ---------- the work ----------
@@ -326,14 +399,26 @@ def check_settings() -> None:
 
 
 def main() -> None:
-    unknown = [a for a in sys.argv[1:] if a != "--dry-run"]
+    args = sys.argv[1:]
+    report_id = None
+    if "--report" in args:
+        i = args.index("--report")
+        if i + 1 >= len(args) or not args[i + 1].isdigit() or "--reasoning-only" not in args:
+            sys.exit("Use --report <id> together with --reasoning-only. Nothing was done.")
+        report_id = int(args[i + 1])
+        args = args[:i] + args[i + 2:]
+    unknown = [a for a in args if a not in ("--dry-run", "--reasoning-only")]
     if unknown:
         sys.exit(f"Unknown option {unknown[0]}. Nothing was done.")
-    dry_run = "--dry-run" in sys.argv
+    dry_run = "--dry-run" in args
 
     C.load_env(BASE_DIR / ".env")
     C.load_env(BASE_DIR / "db" / "supabase.env")
     api = L.make_api(stop_on_error=False)
+
+    if "--reasoning-only" in args:
+        reasoning_only(api, report_id, dry_run)
+        return
 
     if dry_run:
         run = oldest_queued(api)
