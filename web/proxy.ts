@@ -1,5 +1,6 @@
 // Runs before every page. Keeps the login fresh and sends
 // logged-out visitors to /login (and logged-in ones away from it).
+// /auth/callback is open to everyone: it is where the email link lands.
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
@@ -30,6 +31,7 @@ export async function proxy(request: NextRequest) {
 
   const { data } = await supabase.auth.getUser()
   const onLogin = request.nextUrl.pathname.startsWith('/login')
+  if (request.nextUrl.pathname.startsWith('/auth/callback')) return response
 
   if (!data.user && !onLogin) {
     return NextResponse.redirect(new URL('/login', request.url))
