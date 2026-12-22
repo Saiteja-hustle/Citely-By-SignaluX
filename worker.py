@@ -9,7 +9,13 @@ The app and this worker only talk through Supabase:
   2. This worker takes the oldest queued run, sets it to running, checks each
      tracked keyword of that report one at a time, and writes checks and
      competitor_mention rows (only adds rows, never edits or deletes them).
-  3. It sets the run to done, or to failed with a short error, and waits for the next one.
+  3. Phase 3: when every keyword's citation results are saved, it explains each
+     competitor cited from a vendor blog page in the new checks (up to 5 per
+     keyword), with draft_reasoning.py as it is: fetch the page, run the 84 checks,
+     draft the reasoning. It writes page, page_structure, competitor_page_check
+     and reasoning rows. A problem with one competitor is printed and skipped;
+     it never fails the run or touches the citation results.
+  4. It sets the run to done, or to failed with a short error, and waits for the next one.
 
 Settings (read from the environment first, then from these gitignored files):
   db/supabase.env  SUPABASE_URL, SUPABASE_SECRET_KEY
@@ -19,6 +25,7 @@ On a server, set the same names as environment variables. No code change needed.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -30,6 +37,17 @@ sys.path.insert(0, str(BASE_DIR / "db"))
 
 import check_citations as C  # noqa: E402
 import load_past_runs as L  # noqa: E402
+
+# Phase 3: which competitors get a reason. Only mentions with a citation, that are
+# not the searched word itself, and whose cited page is one of these source types.
+# The one list, shared with the app: web/lib/reason-source-types.json
+# (to add roundups later: ["vendor_blog", "third_party_roundup"]).
+REASON_SOURCE_TYPES = set(json.loads((BASE_DIR / "web" / "lib" / "reason-source-types.json").read_text()))
+MAX_REASONS_PER_KEYWORD = 5  # same top 5 and ranking as the Citations tab
+
+# The worker keeps its own copies of fetched pages and check files here (gitignored),
+# so they never mix with the pipeline's data/ folders that load_past_runs.py reads.
+WORKER_DATA = BASE_DIR / "data" / "worker"
 
 
 def now_iso() -> str:
@@ -100,6 +118,144 @@ def save_result(api, keyword_id: int, result: dict) -> int:
     return check_id
 
 
+# ---------- phase 3: reasoning ----------
+
+def competitor_key(name: str) -> str:
+    """Same as competitorKey in web/lib/results.ts."""
+    return name.strip().lower()
+
+
+def is_eligible(m: dict) -> bool:
+    return (m.get("has_citation") is True and m.get("is_search_keyword") is not True
+            and m.get("source_type") in REASON_SOURCE_TYPES)
+
+
+def fetch_chunked(api, table: str, columns: str, field: str, ids: list) -> list:
+    rows = []
+    for i in range(0, len(ids), 200):
+        part = ",".join(str(x) for x in ids[i:i + 200])
+        offset = 0
+        while True:
+            got = api("GET", table, f"?select={columns}&{field}=in.({part})&order=id"
+                                    f"&limit=1000&offset={offset}").json()
+            rows += got
+            offset += len(got)
+            if len(got) < 1000:
+                break
+    return rows
+
+
+def eligible_competitors(api, keyword_id: int, check_id: int) -> list[dict]:
+    """The competitors of this check that get a reason, best first, at most 5.
+    One per competitor: a name found by 'ai' and 'list' is merged, 'ai' first.
+    Ranked like the Citations tab: days seen, then checks, then name."""
+    mentions = api("GET", "competitor_mention",
+                   "?select=id,check_id,name,source_url,source_type,found_by,has_citation,is_search_keyword"
+                   f"&check_id=eq.{check_id}&order=id").json()
+    picked = {}
+    for m in mentions:
+        if not is_eligible(m):
+            continue
+        key = competitor_key(m["name"])
+        have = picked.get(key)
+        if have is None or (have["found_by"] != "ai" and m["found_by"] == "ai"):
+            picked[key] = m
+    if not picked:
+        return []
+
+    checks = fetch_chunked(api, "checks", "id,checked_at", "keyword_id", [keyword_id])
+    day_of = {c["id"]: utc_date(c["checked_at"]) for c in checks}
+    days, seen = {}, {}
+    for m in fetch_chunked(api, "competitor_mention", "id,check_id,name,is_search_keyword",
+                           "check_id", list(day_of)):
+        if m.get("is_search_keyword") is True:
+            continue
+        key = competitor_key(m["name"])
+        days.setdefault(key, set()).add(day_of[m["check_id"]])
+        seen.setdefault(key, set()).add(m["check_id"])
+    ranked = sorted(picked.items(), key=lambda kv: (-len(days.get(kv[0], ())), -len(seen.get(kv[0], ())),
+                                                   kv[1]["name"].casefold(), kv[1]["name"]))
+    return [m for _, m in ranked[:MAX_REASONS_PER_KEYWORD]]
+
+
+def load_reasoner():
+    """draft_reasoning.py as it is, with its file output pointed at data/worker/."""
+    import draft_reasoning as DR
+    import fetch_structure as FS
+    import run_checks as RC
+
+    FS.HTML_DIR, FS.STRUCT_DIR, FS.TEXT_DIR = (WORKER_DATA / "html", WORKER_DATA / "structure",
+                                               WORKER_DATA / "text")
+    RC.STRUCT_DIR, RC.OUT_DIR = WORKER_DATA / "structure", WORKER_DATA / "checks"
+    DR.REASONING_DIR = WORKER_DATA / "reasoning"
+    chunks = DR.load_chunks()
+    return {"DR": DR, "RC": RC, "FS": FS, "labels": RC.load_labels(),
+            "reason_chunks": DR.reason_chunks_by_reason_id(chunks), "style": DR.find_style_chunk(chunks)}
+
+
+def reason_row_for(R, keyword: str, m: dict) -> dict:
+    return {"competitor": m["name"], "keyword": keyword, "source_type": m["source_type"],
+            "source_url": m["source_url"], "_found_in_file": None}
+
+
+def explain_one(api, R, keyword_id: int, keyword: str, m: dict) -> dict:
+    """One competitor: draft_reasoning.run_one_row as it is, then its rows, written with
+    the loader's mapping (load_past_runs.py). Returns the LLM calls made and what was saved.
+    If run_one_row raises (an LLM error), nothing is written, like the pipeline's --all."""
+    DR, RC, FS = R["DR"], R["RC"], R["FS"]
+    row = reason_row_for(R, keyword, m)
+    url = row["source_url"]
+    out = DR.run_one_row(row, R["labels"], R["reason_chunks"], R["style"], refresh=True)
+
+    if out["page_ok"]:
+        structure = RC.load_structure(url)  # the file run_one_row's fetch just wrote
+        page_id = api("POST", "page", "?select=id", L.clean([L.page_row_from_structure(structure)]),
+                      "return=representation").json()[0]["id"]
+        api("POST", "page_structure", "", L.clean([{**L.structure_row(structure), "page_id": page_id}]))
+        saved = L.read(RC.OUT_DIR / f"{FS._key(url)}.json")  # the checks run_one_row just ran
+        if saved.get("url") == url and saved.get("query") == keyword:
+            api("POST", "competitor_page_check", "", L.clean([
+                {**L.page_check_row(res), "page_id": page_id, "keyword_id": keyword_id, "reason_id": rid}
+                for rid, res in saved["results"].items()]))
+
+    record = L.read(DR.save_reasoning(row, out))
+    reasoning = {k: v for k, v in L.reasoning_row(record).items() if k != "created_at"}  # database fills the time
+    api("POST", "reasoning", "", L.clean([{**reasoning, "competitor_mention_id": m["id"]}]))
+    print(f"    {keyword!r} / {m['name']}: {out['verdict'][:60]}"
+          + (f" (no LLM: {out['skip_reason']})" if out["skip_reason"] else ""))
+    return {"llm": (1 + int(bool(out.get("retried")))) if out["llm_called"] else 0}
+
+
+def run_reasoning(api, new_checks: list[tuple[dict, int]]) -> None:
+    """Phase 3 step. Never raises: every problem is printed and the run still ends done."""
+    try:
+        R = load_reasoner()
+        plan = []
+        for kw, check_id in new_checks:
+            for m in eligible_competitors(api, kw["id"], check_id):
+                plan.append((kw, m))
+    except (Exception, SystemExit) as e:
+        print(f"  Reasons: skipped, could not start: {short(e)}")
+        return
+    DR = R["DR"]
+    fetches = sum(DR.skip_reason_before_fetch(reason_row_for(R, kw["keyword"], m),
+                                              DR.resolve_bucket(m["source_type"])) is None
+                  for kw, m in plan)
+    print(f"  Reasons: {len(plan)} eligible competitor(s) (vendor blog pages, at most "
+          f"{MAX_REASONS_PER_KEYWORD} per keyword), {fetches} page fetch(es), "
+          f"up to {2 * fetches} LLM call(s) (1 each, plus 1 retry only if a quote fails).")
+    n_llm = n_saved = n_problems = 0
+    for kw, m in plan:
+        try:
+            n_llm += explain_one(api, R, kw["id"], kw["keyword"], m)["llm"]
+            n_saved += 1
+        except (Exception, SystemExit) as e:
+            n_problems += 1
+            print(f"    PROBLEM {kw['keyword']!r} / {m['name']}: {short(e)}. Nothing saved for it.")
+    print(f"  Reasons: {n_saved} saved, {n_problems} problem(s), {n_llm} LLM call(s) counted "
+          f"(a call that errored is not counted).")
+
+
 # ---------- the work ----------
 
 def print_plan(keywords: list[dict]) -> None:
@@ -107,6 +263,9 @@ def print_plan(keywords: list[dict]) -> None:
     print(f"  {n} tracked keyword(s) will be checked, one at a time.")
     print(f"  Paid calls: {n} DataForSEO call(s), and up to {n} LLM call(s) "
           f"(one per keyword that has an AI Overview).")
+    print(f"  Then reasons: up to {MAX_REASONS_PER_KEYWORD * n} page fetch(es) and up to "
+          f"{2 * MAX_REASONS_PER_KEYWORD * n} LLM call(s) ({MAX_REASONS_PER_KEYWORD} vendor blog "
+          f"pages per keyword, 1 call each plus 1 retry only if a quote fails).")
 
 
 def run_one(api, run: dict) -> None:
@@ -122,6 +281,7 @@ def run_one(api, run: dict) -> None:
         if not keywords:
             raise RuntimeError("no tracked prompts")
         print_plan(keywords)
+        new_checks = []
         for i, kw in enumerate(keywords, 1):
             result = C.check_keyword(
                 {"prompt_id": kw["id"], "keyword": kw["keyword"]},
@@ -129,9 +289,10 @@ def run_one(api, run: dict) -> None:
                 known_competitors=report.get("competitors") or [],
                 prior_days=prior_days(api, kw["id"]),
             )
-            save_result(api, kw["id"], result)
+            new_checks.append((kw, save_result(api, kw["id"], result)))
             print(f"  [{i}/{len(keywords)}] {kw['keyword']}: overview={result['overview_present']} "
                   f"named={result['named']} cost=${result['cost']}")
+        run_reasoning(api, new_checks)  # never raises; the run stays 'running' meanwhile
         set_run(api, run_id, "", {"status": "done", "finished_at": now_iso()})
         print(f"Run {run_id}: done.")
     except (Exception, SystemExit) as e:

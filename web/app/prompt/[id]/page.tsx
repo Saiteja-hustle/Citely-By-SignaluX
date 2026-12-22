@@ -1,5 +1,5 @@
 'use client'
-// Screen 7: Prompt detail, Citations tab only.
+// Screen 7: Prompt detail. Citations tab, and the Reasons tab (components/Reasons.tsx).
 // Top 5 competitors: each counted once per check (found by 'ai' and 'list' = one),
 // ranked by the number of days they appeared. Results by date: one row per check.
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -7,6 +7,7 @@ import { useParams } from 'next/navigation'
 import { supabaseBrowser } from '@/lib/supabase/client'
 import { getMyReport, type Report } from '@/lib/report'
 import { Shell } from '@/components/Sidebar'
+import { Reasons } from '@/components/Reasons'
 import {
   checksFor, competitorKey, competitorsOfCheck, errText, fmtWhen, mentionsFor, SOURCE_TYPE,
   utcDay, type Check, type Keyword, type Mention,
@@ -14,7 +15,7 @@ import {
 
 type Top = { key: string; name: string; days: number; checks: number; source: Mention | null; inList: boolean }
 type ByDate = { check: Check; names: string[] }
-type Data = { kw: Keyword; report: Report; checks: Check[]; top: Top[]; checkedDays: number; byDate: ByDate[] }
+type Data = { kw: Keyword; report: Report; checks: Check[]; mentions: Mention[]; top: Top[]; checkedDays: number; byDate: ByDate[] }
 
 function build(kw: Keyword, report: Report, checks: Check[], mentions: Mention[]): Data {
   // checks arrive newest first
@@ -44,7 +45,7 @@ function build(kw: Keyword, report: Report, checks: Check[], mentions: Mention[]
     .sort((a, b) => b.days - a.days || b.checks - a.checks || a.name.localeCompare(b.name))
     .slice(0, 5)
   const checkedDays = new Set(checks.map((c) => utcDay(c.checked_at))).size
-  return { kw, report, checks, top, checkedDays, byDate }
+  return { kw, report, checks, mentions, top, checkedDays, byDate }
 }
 
 export default function PromptDetail() {
@@ -54,6 +55,7 @@ export default function PromptDetail() {
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
+  const [tab, setTab] = useState<'citations' | 'reasons'>('citations')
 
   const load = useCallback(async () => {
     setLoading(true); setError(''); setMissing(false)
@@ -128,7 +130,12 @@ export default function PromptDetail() {
           </div>
 
           <div role="tablist" aria-label="Prompt detail" style={{ display: 'flex', borderBottom: '1px solid #E3E6EB', marginBottom: 24 }}>
-            <button role="tab" type="button" aria-selected="true" style={{ height: 44, padding: '0 4px', background: 'none', border: 0, borderBottom: '2px solid #2B4FCB', font: 'inherit', fontSize: 15, fontWeight: 600, color: '#1E3A9E' }}>Citations</button>
+            {(['citations', 'reasons'] as const).map((t) => (
+              <button key={t} role="tab" type="button" aria-selected={tab === t} onClick={() => setTab(t)}
+                style={{ height: 44, padding: '0 4px', marginRight: 24, background: 'none', border: 0, borderBottom: tab === t ? '2px solid #2B4FCB' : '2px solid transparent', font: 'inherit', fontSize: 15, fontWeight: tab === t ? 600 : 500, color: tab === t ? '#1E3A9E' : '#555D6B', cursor: 'pointer' }}>
+                {t === 'citations' ? 'Citations' : 'Reasons'}
+              </button>
+            ))}
           </div>
 
           {data.checks.length === 0 ? (
@@ -136,6 +143,8 @@ export default function PromptDetail() {
               <div style={{ fontSize: 18, fontWeight: 600 }}>Not checked yet</div>
               <p className="muted" style={{ fontSize: 14 }}>Use Check now on the dashboard. Results show here when the check is done.</p>
             </div>
+          ) : tab === 'reasons' && latest ? (
+            <Reasons supabase={supabase} latest={latest} checks={data.checks} mentions={data.mentions} />
           ) : (
             <div role="tabpanel">
               <h2 style={{ margin: '0 0 10px', fontSize: 16, fontWeight: 600 }}>Top 5 competitors cited</h2>

@@ -16,8 +16,7 @@ from datetime import datetime
 
 import load_past_runs as L
 
-STRUCT_FIELDS = ["title", "meta_description", "canonical", "robots_meta", "headings", "lists",
-                 "tables", "faq", "dates", "schema", "author", "links"]
+STRUCT_FIELDS = L.STRUCT_FIELDS
 
 
 def when(text):
@@ -134,7 +133,7 @@ def sync(api, preview):
         url = raw["url"]
         if url not in latest:
             continue  # no page row, so nothing uses it
-        now = L.clean(L.pick(raw, *STRUCT_FIELDS))
+        now = L.clean(L.structure_row(raw))
         if url in structured and structured[url][2] == now:
             continue
         pid, stamp = latest[url][1], latest[url][0]
@@ -145,10 +144,7 @@ def sync(api, preview):
                 s.notes.append(f"structure changed but has the same fetch time, not added: {url}")
                 continue
             if pid is None:
-                pid = s.add("page", {
-                    "url": url, "resolved_url": url, "fetched_at": raw["fetched_at"], "ok": True,
-                    "status_code": raw.get("http_status"), "error": None, "title": raw.get("title"),
-                    "text": raw.get("text"), "word_count": len((raw.get("text") or "").split())})
+                pid = s.add("page", L.page_row_from_structure(raw))
                 remember(url, stamp, pid)
         s.add("page_structure", {**now, "page_id": pid})
         saved[pid] = now
@@ -167,7 +163,7 @@ def sync(api, preview):
             continue
         for rid, res in c["results"].items():
             key = (page, kid[kw], rid)
-            row = L.pick(res, "checker_type", "use_as", "status", "value", "note")
+            row = L.page_check_row(res)
             if key not in have:
                 s.add("competitor_page_check",
                       {**row, "page_id": page, "keyword_id": kid[kw], "reason_id": rid})
