@@ -7,3 +7,6 @@ __pycache__/
 
 # database secret key
 supabase.env
+
+# web app keys
+web/.env.local

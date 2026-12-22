@@ -1,0 +1,29 @@
+/* Colours and controls copied from the Claude Design screens. */
+body { margin: 0; background: #F6F7F9; font-family: Inter, system-ui, sans-serif; color: #15171C; }
+a { color: #2B4FCB; } a:hover { color: #1E3A9E; }
+.muted { color: #555D6B; }
+.err { font-size: 13px; color: #B42318; }
+.card { background: #fff; border: 1px solid #E3E6EB; border-radius: 12px; }
+.inp { width: 100%; box-sizing: border-box; height: 44px; padding: 0 12px; border: 1px solid #CDD2DA; border-radius: 8px; font: inherit; font-size: 15px; color: #15171C; background: #fff; }
+.inp:focus { outline: 2px solid #2B4FCB; outline-offset: 1px; border-color: #2B4FCB; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 44px; padding: 0 20px; border-radius: 8px; border: 0; background: #2B4FCB; color: #fff; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; text-decoration: none; box-sizing: border-box; }
+.btn:hover { background: #1E3A9E; }
+.btn:disabled { background: #B9C3E6; cursor: not-allowed; }
+.btn2 { background: #fff; color: #15171C; border: 1px solid #CDD2DA; }
+.btn2:hover { background: #F6F7F9; }
+.lnk { background: none; border: 0; padding: 0; font: inherit; font-size: 14px; color: #2B4FCB; cursor: pointer; text-decoration: underline; }
+.label { font-size: 14px; font-weight: 500; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.t { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+.t thead th { position: sticky; top: 0; text-align: left; font-weight: 500; color: #555D6B; font-size: 13px; padding: 10px 14px; background: #F6F7F9; border-bottom: 1px solid #E3E6EB; }
+.t td { padding: 12px 14px; border-bottom: 1px solid #EEF0F3; }
+.t tbody tr:last-child td { border-bottom: 0; }
+.num { text-align: right !important; font-variant-numeric: tabular-nums; }
+.sb { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.ck { width: 18px; height: 18px; accent-color: #2B4FCB; cursor: pointer; }
+.chipx { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border: 0; background: none; border-radius: 6px; cursor: pointer; color: #555D6B; }
+.chipx:hover { background: #E3E6EB; }
+.pill { margin-left: 8px; font-size: 12px; color: #555D6B; border: 1px solid #CDD2DA; border-radius: 999px; padding: 2px 8px; }
+.spin { width: 28px; height: 28px; border-radius: 50%; border: 3px solid #E3E6EB; border-top-color: #2B4FCB; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

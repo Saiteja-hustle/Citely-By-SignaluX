@@ -1,0 +1,8 @@
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+
+# Supabase keys live here. Never commit it.
+.env.local
+.env*.local
