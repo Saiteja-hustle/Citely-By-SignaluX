@@ -40,6 +40,27 @@ def pick(source, *names):
     return {n: source.get(n) for n in names}
 
 
+# ---------- one check result -> rows (also used by worker.py) ----------
+
+def check_row(c):
+    """A check_citations.py result -> one checks row (keyword_id added by the caller)."""
+    return pick(c, "checked_at", "status_code", "status_message", "cost", "overview_present",
+                "asynchronous_ai_overview", "named", "raw_response")
+
+
+def mention_rows(c):
+    """A check_citations.py result -> its competitor_mention rows (check_id added by the caller)."""
+    rows = []
+    for found_by, key in (("ai", "competitors"), ("list", "known_competitors_named")):
+        for m in c[key]:
+            row = pick(m, "name", "source_name", "source_title", "source_url", "source_type",
+                       "has_citation", "is_search_keyword", "recurring", "recurrence_days",
+                       "recurrence_checked_days")
+            row["found_by"] = found_by
+            rows.append(row)
+    return rows
+
+
 # ---------- read the files into rows (links are still names, not ids) ----------
 
 def collect():
@@ -50,16 +71,9 @@ def collect():
 
     for f in sorted((DATA / "checks").glob("prompt*.json")):
         c = read(f)
-        row = pick(c, "checked_at", "status_code", "status_message", "cost", "overview_present",
-                   "asynchronous_ai_overview", "named", "raw_response")
-        checks.append((f.name, c["keyword"], row))
-        for found_by, key in (("ai", "competitors"), ("list", "known_competitors_named")):
-            for m in c[key]:
-                row = pick(m, "name", "source_name", "source_title", "source_url", "source_type",
-                           "has_citation", "is_search_keyword", "recurring", "recurrence_days",
-                           "recurrence_checked_days")
-                row["found_by"] = found_by
-                mentions.append((f.name, row))
+        checks.append((f.name, c["keyword"], check_row(c)))
+        for row in mention_rows(c):
+            mentions.append((f.name, row))
 
     pages = {}
     for f in sorted((DATA / "pages").glob("*.json")):
@@ -153,17 +167,25 @@ def expected(data):
 
 # ---------- talk to Supabase ----------
 
-def make_api():
+def make_api(stop_on_error=True):
+    """stop_on_error=False (worker.py) raises an error instead of exiting.
+    SUPABASE_URL and SUPABASE_SECRET_KEY set in the environment win over the file."""
+    import os
+
     import requests
 
     env = Path(__file__).with_name("supabase.env")
-    key = ""
+    key = os.environ.get("SUPABASE_SECRET_KEY", "")
+    url = os.environ.get("SUPABASE_URL", "")
     if env.exists():
         for line in env.read_text().splitlines():
-            if line.startswith("SUPABASE_SECRET_KEY="):
+            if line.startswith("SUPABASE_SECRET_KEY=") and not key:
                 key = line.split("=", 1)[1].strip().strip("\"'")
+            if line.startswith("SUPABASE_URL=") and not url:
+                url = line.split("=", 1)[1].strip().strip("\"'")
     if not key:
         sys.exit(f"No SUPABASE_SECRET_KEY found in {env}")
+    base = url.rstrip("/") + "/rest/v1/" if url else URL
     headers = {"apikey": key}
     if not key.startswith("sb_"):
         headers["Authorization"] = f"Bearer {key}"  # older style keys need this too
@@ -172,7 +194,9 @@ def make_api():
         h = dict(headers)
         if prefer:
             h["Prefer"] = prefer
-        r = requests.request(method, URL + table + query, headers=h, json=rows, timeout=120)
+        r = requests.request(method, base + table + query, headers=h, json=rows, timeout=120)
+        if not r.ok and not stop_on_error:
+            raise RuntimeError(f"{table}: {r.status_code} {r.text[:300]}")
         if not r.ok:
             sys.exit(f"\nSTOPPED at table '{table}': {r.status_code} {r.text[:600]}\n"
                      "Send me this message. Do not run it again yet.")

@@ -1,7 +1,7 @@
 'use client'
 // Screen 5: sort and tick queries, or type your own, then Track.
 // Track sets keyword.tracked to true for ticked rows and false for the rest.
-// Phase 1 stops after this save.
+// After the save, the user goes to the dashboard.
 import { useEffect, useMemo, useState } from 'react'
 import { supabaseBrowser } from '@/lib/supabase/client'
 import { getMyReport, reportName, type Report } from '@/lib/report'
@@ -31,7 +31,6 @@ export default function Pick() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const [saved, setSaved] = useState<number | null>(null)
 
   async function load() {
     const r = await getMyReport(supabase)
@@ -67,11 +66,11 @@ export default function Pick() {
   }
   const arrow = (k: Key) => (k === sortKey ? (dir === 1 ? '↑' : '↓') : '')
 
-  function toggle(k: string) { setSel({ ...sel, [k]: !sel[k] }); setSaved(null) }
+  function toggle(k: string) { setSel({ ...sel, [k]: !sel[k] }) }
   function toggleAll() {
     const next = { ...sel }
     shown.forEach((r) => { next[r.keyword] = !allOn })
-    setSel(next); setSaved(null)
+    setSel(next)
   }
 
   function addOwn(e: React.FormEvent) {
@@ -84,7 +83,7 @@ export default function Pick() {
       setRows([...rows, { id: null, keyword: v, impressions: null, clicks: null, ctr: null, position: null }])
       setSel({ ...sel, [v]: true })
     }
-    setDraft(''); setQuery(''); setSaved(null)
+    setDraft(''); setQuery('')
   }
 
   async function track() {
@@ -111,11 +110,9 @@ export default function Pick() {
         const { error } = await supabase.from('keyword').update({ tracked: false }).in('id', offIds.slice(i, i + 300))
         if (error) throw error
       }
-      await load()
-      setSaved(onIds.length + own.length)
+      window.location.href = '/dashboard'
     } catch (e) {
       setError(`Could not save: ${e instanceof Error ? e.message : String(e)}`)
-    } finally {
       setSaving(false)
     }
   }
@@ -192,11 +189,6 @@ export default function Pick() {
           </div>
         </div>
         {error && <p className="err" role="alert" style={{ marginTop: 16 }}>{error}</p>}
-        {saved != null && (
-          <p role="status" style={{ marginTop: 16, fontSize: 15, color: '#1F7A44' }}>
-            Saved {saved} tracked prompt{saved === 1 ? '' : 's'}.
-          </p>
-        )}
       </main>
     </div>
   )

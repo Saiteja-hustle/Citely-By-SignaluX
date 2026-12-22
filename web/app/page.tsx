@@ -20,7 +20,14 @@ export default function Home() {
           .select('id', { count: 'exact', head: true })
           .eq('report_id', report.id)
         if (error) throw error
-        router.replace(count ? '/pick' : '/upload')
+        if (!count) return router.replace('/upload')
+        const tracked = await supabase
+          .from('keyword')
+          .select('id', { count: 'exact', head: true })
+          .eq('report_id', report.id)
+          .eq('tracked', true)
+        if (tracked.error) throw tracked.error
+        router.replace(tracked.count ? '/dashboard' : '/pick')
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
       }
