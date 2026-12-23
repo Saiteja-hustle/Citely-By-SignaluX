@@ -1,0 +1,29 @@
+{
+  "_note": "Phase 4 'data' part: Tj's own real CursorClip action items (approved 2026-12-18), on-page/technical only. Shown to the LLM as STYLE examples: shape, length and specificity. Their facts and numbers are NOT inputs and must never be reused. Improve this list over time.",
+  "examples": [
+    {
+      "keyword": "screen studio alternative",
+      "task": "Add an FAQ built from real thread questions",
+      "where": "Screen Studio alternatives roundup",
+      "why": "Screenhance's page, which Google cites, has an 8-question FAQ and the AI's description of it matches those answers. Buyers in Reddit and Hacker News threads ask the same questions. CursorClip's roundup has a 7-question FAQ that does not answer these."
+    },
+    {
+      "keyword": "screen studio alternative",
+      "task": "Add a quick-answer block that mirrors the AI's split: Paid and one-time / Free and open-source",
+      "where": "Screen Studio alternatives roundup (top of page)",
+      "why": "The AI answer is split into two buckets, Paid and one-time and Free and open-source, with a price, best-for line and trade-off for each tool. The roundup is about 7,000 words and already ranks #2, but it has no block shaped like that, so there is nothing for the AI to quote."
+    },
+    {
+      "keyword": "loom cheaper alternative",
+      "task": "Restructure the Loom page like Cap's: 'CursorClip: A Cheaper Loom Alternative for Mac (2026)'",
+      "where": "/blog/cursorclip-vs-loom/",
+      "why": "Cap's page and CursorClip's page both compare one tool with Loom, and the AI cited Cap's anyway. What differs is the title: Cap's reads as the answer to the query, CursorClip's reads as a pricing guide ('Loom Pricing 2026: Plans, Free Plan Limits, Cheaper Option'). The page holds position 9.25 with 1,381 impressions and 0 clicks."
+    },
+    {
+      "keyword": "best screen recorder for mac",
+      "task": "Make price, size and free-vs-paid facts match everywhere",
+      "where": "Site-wide, plus off-site profiles",
+      "why": "A third-party analysis on 13 Oct found CursorClip's facts differ across the web: the homepage says $70 lifetime and 27.4 MB; Peerlist says $47; AlternativeTo and TrustMRR say $59; Dodo's index and BetaList say 18 MB. Not yet verified. An AI that sees conflicting numbers will skip or hedge. It is the cheapest fix and helps all four prompts."
+    }
+  ]
+}

@@ -112,6 +112,39 @@ def reasoning_row(r):
     return row
 
 
+# ---------- phase 4 rows: one mapping, used for files (below) and by worker.py ----------
+
+def _num(v):
+    v = str(v if v is not None else "").strip()
+    return int(v) if v else None
+
+
+def action_row(a, facts, run_date):
+    """One action_items.csv row (draft_action_items.item_rows / no_action_row) -> one
+    action_item row (keyword_id added by the caller). facts: {(keyword, chunk id): cited_fact}."""
+    rid = (a["Based on"] or "").split(".")[0].strip().lower()
+    chunk = f"source-of-truth-v3::{rid}" if rid.startswith("r") else None
+    return {
+        "run_date": run_date, "status": a["Status"], "priority": a["Priority"] or None,
+        "task": a["Task"] or None, "why": a["Why"] or None, "where_to_fix": a["Where"] or None,
+        "based_on_chunk_id": chunk, "cited_fact": facts.get((a["Keyword"], chunk)),
+        "pages_backing": _num(a["Pages backing it"]), "scope": a["Scope"] or None,
+        "competitors": a["Competitors"] or None, "source_urls": a["Source URLs"] or None,
+        "verdict": a["Verdict"] or None, "notes": a["Notes"] or None}
+
+
+def top_pick_row(t, run_date):
+    """One keyword_top5.csv row (draft_action_items.keyword_top5) -> one keyword_top_pick row
+    (keyword_id added by the caller)."""
+    return {
+        "run_date": run_date, "rank": _num(t["Rank"]), "priority": t["Priority"] or None,
+        "type": (t["Type"] or "").strip().lower(), "task": t["Task"] or None,
+        "why": t["Why"] or None, "where_to_fix": t["Where"] or None,
+        "based_on": t["Based on"] or None, "pages_backing": _num(t.get("Pages backing it", t.get("Pages backing"))),
+        "scope": t["Scope"] or None, "competitors": t["Competitors"] or None,
+        "source_urls": t["Source URLs"] or None}
+
+
 # ---------- read the files into rows (links are still names, not ids) ----------
 
 def collect():
@@ -162,16 +195,7 @@ def collect():
     actions = []
     with open(folder / "action_items.csv", newline="", encoding="utf-8-sig") as fh:
         for a in csv.DictReader(fh):
-            rid = a["Based on"].split(".")[0].strip().lower()
-            chunk = f"source-of-truth-v3::{rid}" if rid.startswith("r") else None
-            backing = a["Pages backing it"].strip()
-            actions.append((a["Keyword"], {
-                "run_date": ACTION_DATE, "status": a["Status"], "priority": a["Priority"] or None,
-                "task": a["Task"] or None, "why": a["Why"] or None, "where_to_fix": a["Where"] or None,
-                "based_on_chunk_id": chunk, "cited_fact": facts.get((a["Keyword"], chunk)),
-                "pages_backing": int(backing) if backing else None, "scope": a["Scope"] or None,
-                "competitors": a["Competitors"] or None, "source_urls": a["Source URLs"] or None,
-                "verdict": a["Verdict"] or None, "notes": a["Notes"] or None}))
+            actions.append((a["Keyword"], action_row(a, facts, ACTION_DATE)))
 
     return keywords, checks, mentions, pages, structures, page_checks, reasoning, actions
 
@@ -188,22 +212,8 @@ def keyword_names():
 
 def top_pick_rows(folder, run_date=ACTION_DATE):
     """keyword_top5.csv -> [(keyword, row)] (keyword_id added by the caller)."""
-    def num(v):
-        v = (v or "").strip()
-        return int(v) if v else None
-
-    rows = []
     with open(Path(folder) / TOP5_FILE, newline="", encoding="utf-8-sig") as fh:
-        for t in csv.DictReader(fh):
-            backing = t.get("Pages backing it", t.get("Pages backing"))
-            rows.append((t["Keyword"], {
-                "run_date": run_date, "rank": num(t["Rank"]), "priority": t["Priority"] or None,
-                "type": (t["Type"] or "").strip().lower(), "task": t["Task"] or None,
-                "why": t["Why"] or None, "where_to_fix": t["Where"] or None,
-                "based_on": t["Based on"] or None, "pages_backing": num(backing),
-                "scope": t["Scope"] or None, "competitors": t["Competitors"] or None,
-                "source_urls": t["Source URLs"] or None}))
-    return rows
+        return [(t["Keyword"], top_pick_row(t, run_date)) for t in csv.DictReader(fh)]
 
 
 def check_top_pick(rows, keywords):
