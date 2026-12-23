@@ -103,17 +103,67 @@ a record of what used to be broken.
 
 ## Phase 4 — draft_action_items.py (action items)
 
-- **BLOCKING: `ACTION_CHUNK_HEADING` points at dead headings.** It maps each
-  bucket (article/discussion/backlink) to a fixed heading in
-  `source-of-truth/v1.md` (`### 1.5...`, `### 2.4...`, `### 3.4...`) to pull
-  "how to fix this" text from. The Dec 15 rewrite restructured the doc around
-  Theories and dropped every "what this means for action" section entirely —
-  none of those three headings exist anymore. `draft_task()` and the
-  `task_text()` fallback both crash on this. Needs a decision: write new
-  action sections into source-of-truth, or have the LLM draft "how" from
-  retrieved Theory chunks at runtime instead of a fixed lookup. (2026-12-15,
-  raised, not yet fixed. 2026-12-17: the file is now `source-of-truth/v3.md`,
-  with 84 reason headings and still none of those three.)
+v2 2026-12-18 (branch `phase4-action-items`). No CursorClip input: items come
+only from what the cited competitor pages do, merged per keyword + reason,
+priority by distinct cited pages (3+ P1, 2 P2, 1 P3), one Haiku call per
+keyword per batch of up to 3 signals, rule-based verifier checked per item, one retry for the failed items only.
+
+- **v1 real run (Dec 18, gap-based) findings, fixed in v2:** (a) the same item
+  repeated once per competitor page (puppydog x6, free-videoconverter x2) ->
+  now one item per keyword + reason, listing every backing page; (b) "Based
+  on" quotes were the reason's title line -> quote must now come from the
+  Explanation line; (c) Vmaker's bare sign-up page added a
+  weak R009 item -> thin-page rule (below); (d) keywords with no own page
+  (video bitrate calculator) or where CursorClip already passed got "no
+  action" although CursorClip still isn't cited -> own page removed from
+  phase 4. (2026-12-18)
+- **v2 first real run (Dec 18): 4 of 9 batches failed** on a 5-word minimum
+  quote that Claude added (not asked for). R044's Explanation line is short
+  phrases ("commercial favors listicles (40.86%)"), so good quotes failed.
+  One failing item also dropped the whole batch, a side effect of batching 3
+  reasons per call. Fixed: minimum removed (the Explanation-only rule already
+  blocks title quotes); verifier is per item, the retry only redoes failed
+  signals, and good items in the batch are kept. (2026-12-18)
+- **Thin-page rule is Claude's default, not Tj's call yet.** A page with fewer
+  than 3 H2 sections (with a paragraph under them) can't count as passing a
+  section-based check (R009, R012, R023, R025, R026, R031, R036 - found from
+  the checks that read headings/first paragraphs). It is applied in phase 4
+  only; the step 5 check itself still passes them, so phase 3 can still
+  send R009 for Vmaker-style pages. Change `MIN_SECTIONS` if 3 is wrong.
+  (2026-12-18)
+- **Some phase 4 items will already be done on CursorClip's page.** That is
+  expected now: phase 5 filters them. (2026-12-18)
+- **Phase 5 (parked):** fetch the client's page (`fetch_own_site.py`, kept),
+  compare each phase 4 item: already done / needs edit / needs a new page, then
+  decide what to work on. `data/own_pages.json` stays for it. (2026-12-18)
+- **More LLM calls than v1.** No gap filter means more signals: about one call
+  per 3 distinct reasons per keyword. Check the count in `--dry-run` before a
+  real run. (2026-12-18)
+- **The verifier can't check wording claims in `why`.** It enforces a real
+  Explanation-line quote, allowed `where`, no rule ids, and numbers from the
+  input. The prompt forbids claims about CursorClip's page, but a sentence
+  without a number isn't matched to anything in code. (2026-12-18)
+- **The number rule may be strict.** Any number not in the input fails the
+  item, including harmless ones ("add 3 questions"). One retry is given.
+  (2026-12-18)
+- **Priority support counts every cited article page with a saved structure,**
+  including pages whose phase 3 reasoning FAILed or skipped. Google redirect
+  links and discussion sources are never counted. (2026-12-18)
+- **Site-level reasons (robots.txt, llms.txt, sitemap, rendered DOM) come back
+  "unknown"** on competitor pages too, so they never become signals.
+  (2026-12-18)
+- **Technical cross-site item (price/size wording everywhere) is out of this
+  version**: it has no competitor citation behind it. (2026-12-18)
+- **Discussion and backlink buckets are on hold** (on-page/technical only for
+  now). Their rows show "bucket ... is on hold". (2026-12-18)
+- **`export_review_sheet.py` still calls the old phase 4 functions**
+  (`generate_action_items`, `verify_action_items`, `save_action_items`), which
+  no longer exist. It was already crashing on the dead headings. Phase 4 now
+  writes its own CSV; retire or update this script. (2026-12-18)
+- **Examples are 4 of Tj's real items, style only.** Their Why lines use GSC
+  numbers and thread research the pipeline doesn't have; the prompt says
+  never reuse their facts. Improve `data/action_item_examples.json` over time.
+  (2026-12-18)
 - **`export_review_sheet.py`'s phase 3 rows are per-bucket-per-keyword**,
   while phase 2's rows are per-citation — they don't line up 1:1 in a
   combined sheet. Needs a join key or a different layout once phase 4 is
@@ -122,6 +172,81 @@ a record of what used to be broken.
   section were dropped**, not carried forward, when rubric-v1.md was
   rewritten (PR1). Flagged in that PR's body, never answered: does any of
   that need to be preserved somewhere?
+
+### Dec 19 review notes (Tj) - to fix later unless marked "planned"
+
+Decisions (built 2026-12-19 on `phase4-action-items`; awaiting Tj's run):
+- **Technical reasons never P1.** "Technical" = site structure + technical
+  AEO = R050 to R084 (35 reasons, not only the Technical AEO category).
+  These cap at P3 whatever the page count; content reasons (R001 to R049)
+  come first in any ordering. Reason: we do not yet know whether tags and
+  site-structure changes move the needle. (built: `TECHNICAL_REASONS`, `priority_from_count`)
+- **Same items on different source URLs (Tella: ScreenPal vs Puppydog).**
+  Items are merged per keyword + reason, so two pages that pass the same
+  check give both rows the same item. Planned: each row shows only items
+  unique to its page; shared items go into the keyword top 5. (built: "Scope"
+  column in action_items.csv; the per-row sheet view filters on it)
+- **Per-keyword top 5 on-page changes**, across all competitors and source
+  URLs. Content items first, technical last. Each with task, where, why. The
+  per-row output stays as it is (apart from the unique-items change). (built:
+  `keyword_top5.csv` + `.json`, no LLM call. A shared item ranked below 5
+  shows only in action_items.csv, not on any row or the top 5.)
+
+Gaps (not planned yet):
+- **One competitor, many days, many source URLs.** Today recurrence counts
+  the competitor only. Needed: a column that keeps every source URL the
+  competitor was cited with, with recurrence per URL (for example Borumi: 4
+  URLs over 4 weeks, one URL cited 2 to 3 times).
+- **Source types still "Unknown"** on some rows. Find out why and fix.
+- **AI Overview text is not captured.** We keep the competitor name and
+  source URL, not the generated text the citation sits in. That text is
+  likely the strongest hint for why it was cited (for example an FAQ
+  schema answer). Capture it word for word.
+- **YouTube video behind a Google redirect link** shows as a vendor
+  blog or unknown. Needs checking (see the Google redirect gap above).
+- **One source URL cited for 2 or 3 keywords:** reasons should be written
+  once per source URL, not once per keyword. Decide how to write it.
+- **Directories and backlink-only sites (Product Hunt, TechJockey type).**
+  Their whole job is listing products, so no article or H2 advice applies.
+  Need a judge (LLM or rule) that labels the page a directory and says "get
+  listed / get a backlink" instead.
+- **Competitor's own listicle (Puppydog wrote 10 Screen Studio alternatives).**
+  The action for us is "write our own article for that keyword", and
+  "get a backlink from them". Needs a page-type label and an edge-case rule.
+- **Two competitors cited for the same reason** get the same solution; check
+  the merge handles it, and whether it should be one item.
+- **`cited_fact` is sometimes not a real quote** for some competitors. The
+  verifier checks quotes against the reason text, but the model can still
+  pick a weak or wrong line. Check which rows and why.
+- Not a gap (already solved): one source URL appearing under several competitor
+  rows.
+
+### Dec 19: how sure are we that a reason is why a page was cited? (parked, needs analysis)
+
+- **Every item is a guess, not proof.** A reason becomes a signal when
+  phase 3 picked it for the row and the competitor page passes its check.
+  That says the page does the thing. It does not say the AI cited the page
+  because of it. A page can pass H2, canonical, date and schema checks at once,
+  and the real cause could be any of them, or none (brand strength, domain,
+  retrieval). Nothing in the pipeline separates cause from coincidence yet.
+- **Repeated items (H2 answers, last-updated date, listicle) across keywords.**
+  In the Dec 18 round 2, R009 (H2 answers), R002 (date) and R044 (listicle)
+  appear on 4 of 5 keywords. Likely reasons, not yet proven: (a) most pages
+  pass these checks, so they are always "cited pages do it"; (b) phase 3
+  retrieval keeps picking the same broad reasons; (c) no comparison with pages
+  that were NOT cited, so a common trait looks like a cause. Needs an analysis
+  of how often each reason passes on cited vs uncited pages before weighting.
+- **Idea: use the AI Overview text as evidence.** The generated answer text
+  shows what the AI actually quoted or paraphrased from each source (a table
+  row, an FAQ answer, a date, a short direct answer). Match that text to page
+  parts and to reasons. If the text lifts a table row, that supports the table
+  reason; if it lifts an FAQ answer, that supports schema/FAQ. This would turn
+  "the page has X" into "the AI used X". Depends on the gap "AI Overview text
+  is not captured" above.
+- **Idea: weighting.** Weight a reason by evidence, not by page count alone:
+  (1) text-match to the AI Overview, (2) cited vs uncited pages for the same
+  keyword, (3) repeat across days and keywords. Until then labels should say
+  "pattern seen on cited pages", not "reason it was cited".
 
 ## Research / corpus
 
@@ -154,6 +279,11 @@ a record of what used to be broken.
   not edited. (2026-12-18)
 
 ## Resolved
+
+- ~~BLOCKING: `ACTION_CHUNK_HEADING` pointed at dead source-of-truth headings~~
+  — phase 4 rebuilt without them: no fixed "How" text; items come from
+  gaps (competitor passes, CursorClip fails) and are grounded in the reason
+  text itself. (2026-12-18)
 
 - ~~Rubric WHY bar sat in `allowed_ids`, so the model could cite it~~ (conflicted
   with the locked "rubric is never citeable" rule) — step 6 shows it as a
