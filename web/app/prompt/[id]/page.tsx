@@ -1,19 +1,21 @@
 'use client'
-// Screen 7: Prompt detail. Citations tab, and the Reasons tab (components/Reasons.tsx).
+// Screen 7: Prompt detail. Citations tab, the Reasons tab (components/Reasons.tsx)
+// and the Actions tab (components/Actions.tsx). A competitor name opens its own action items.
 // Top 5 competitors: each counted once per check (found by 'ai' and 'list' = one),
 // ranked by the number of days they appeared. Results by date: one row per check.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { useParams } from 'next/navigation'
 import { supabaseBrowser } from '@/lib/supabase/client'
 import { getMyReport, type Report } from '@/lib/report'
 import { Shell } from '@/components/Sidebar'
 import { Reasons } from '@/components/Reasons'
+import { Actions, CompetitorItems } from '@/components/Actions'
 import {
   checksFor, competitorKey, competitorsOfCheck, errText, fmtWhen, mentionsFor, SOURCE_TYPE,
   utcDay, type Check, type Keyword, type Mention,
 } from '@/lib/results'
 
-type Top = { key: string; name: string; days: number; checks: number; source: Mention | null; inList: boolean }
+type Top = { key: string; name: string; days: number; checks: number; source: Mention | null; inList: boolean; urls: string[] }
 type ByDate = { check: Check; names: string[] }
 type Data = { kw: Keyword; report: Report; checks: Check[]; mentions: Mention[]; top: Top[]; checkedDays: number; byDate: ByDate[] }
 
@@ -28,10 +30,11 @@ function build(kw: Keyword, report: Report, checks: Check[], mentions: Mention[]
     for (const [key, ms] of comps) {
       let t = tops.get(key)
       if (!t) {
-        t = { key, name: ms[0].name, days: 0, checks: 0, source: null, inList: list.has(key), daySet: new Set() }
+        t = { key, name: ms[0].name, days: 0, checks: 0, source: null, inList: list.has(key), urls: [], daySet: new Set() }
         tops.set(key, t)
       }
       t.checks += 1
+      for (const m of ms) if (m.source_url && !t.urls.includes(m.source_url)) t.urls.push(m.source_url)
       t.daySet.add(utcDay(c.checked_at))
       // newest mention with a link; 'ai' first, it carries the cited source
       if (!t.source?.source_url) {
@@ -55,7 +58,8 @@ export default function PromptDetail() {
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
-  const [tab, setTab] = useState<'citations' | 'reasons'>('citations')
+  const [tab, setTab] = useState<'citations' | 'reasons' | 'actions'>('citations')
+  const [openKey, setOpenKey] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true); setError(''); setMissing(false)
@@ -130,15 +134,17 @@ export default function PromptDetail() {
           </div>
 
           <div role="tablist" aria-label="Prompt detail" style={{ display: 'flex', borderBottom: '1px solid #E3E6EB', marginBottom: 24 }}>
-            {(['citations', 'reasons'] as const).map((t) => (
+            {(['citations', 'reasons', 'actions'] as const).map((t) => (
               <button key={t} role="tab" type="button" aria-selected={tab === t} onClick={() => setTab(t)}
                 style={{ height: 44, padding: '0 4px', marginRight: 24, background: 'none', border: 0, borderBottom: tab === t ? '2px solid #2B4FCB' : '2px solid transparent', font: 'inherit', fontSize: 15, fontWeight: tab === t ? 600 : 500, color: tab === t ? '#1E3A9E' : '#555D6B', cursor: 'pointer' }}>
-                {t === 'citations' ? 'Citations' : 'Reasons'}
+                {t === 'citations' ? 'Citations' : t === 'reasons' ? 'Reasons' : 'Actions'}
               </button>
             ))}
           </div>
 
-          {data.checks.length === 0 ? (
+          {tab === 'actions' ? (
+            <Actions supabase={supabase} keywordId={data.kw.id} />
+          ) : data.checks.length === 0 ? (
             <div className="card" style={{ padding: '48px 24px', textAlign: 'center' }}>
               <div style={{ fontSize: 18, fontWeight: 600 }}>Not checked yet</div>
               <p className="muted" style={{ fontSize: 14 }}>Use Check now on the dashboard. Results show here when the check is done.</p>
@@ -164,12 +170,23 @@ export default function PromptDetail() {
                         const type = t.source?.source_type ?? 'unknown'
                         const url = t.source?.source_url
                         return (
-                          <tr key={t.key}>
-                            <th scope="row">{t.name}{!t.inList && <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}> · not in your list</span>}</th>
+                          <Fragment key={t.key}>
+                          <tr>
+                            <th scope="row">
+                              <button type="button" aria-expanded={openKey === t.key} onClick={() => setOpenKey(openKey === t.key ? null : t.key)}
+                                style={{ background: 'none', border: 0, padding: 0, font: 'inherit', fontWeight: 'inherit', color: '#2B4FCB', textDecoration: 'underline', cursor: 'pointer', textAlign: 'left' }}>
+                                {t.name}
+                              </button>{!t.inList && <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}> · not in your list</span>}</th>
                             <td><span className="tag" style={type === 'unknown' ? { borderStyle: 'dashed', color: '#555D6B' } : undefined}>{SOURCE_TYPE[type] ?? type}</span></td>
                             <td style={{ wordBreak: 'break-all' }}>{url ? <a href={url} target="_blank" rel="noopener noreferrer">{url.replace(/^https?:\/\/(www\.)?/, '')}</a> : <span className="muted">No link found</span>}</td>
                             <td className="num">{t.days}</td>
                           </tr>
+                          {openKey === t.key && (
+                            <tr><td colSpan={4} style={{ background: '#F8F9FB' }}>
+                              <CompetitorItems supabase={supabase} keywordId={data.kw.id} name={t.name} urls={t.urls} />
+                            </td></tr>
+                          )}
+                          </Fragment>
                         )
                       })}
                     </tbody>

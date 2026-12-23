@@ -8,6 +8,11 @@
                                                     prints rows per keyword, sends nothing
   python3 load_past_runs.py --top-pick --load      Top 5 only: adds them to keyword_top_pick
 
+  python3 load_past_runs.py --map-to-report 1          dry run: reads the database only, prints
+                                                        per keyword what would be copied, adds nothing
+  python3 load_past_runs.py --map-to-report 1 --load   copies the Dec 18 keyword_top_pick and action_item
+                                                        rows to the same keywords in report 1 (exact match)
+
 The secret key is read from supabase.env, in the same folder as this script:
   SUPABASE_SECRET_KEY=...
 """
@@ -264,6 +269,97 @@ def main_top_pick():
           + ("" if n == len(rows) else f"   <- file had {len(rows)}. Send me this output."))
 
 
+# ---------- copy the Dec 18 rows to the same keywords in a report (--map-to-report N) ----------
+# The past runs were loaded under the prompts.json keywords (report_name 'cursorclip-golden-pair',
+# no report_id), which the app cannot read. This adds copies under the keyword with exactly the
+# same text in report N. Existing rows are never changed. Keywords with no exact match are skipped.
+
+MAP_TABLES = ["keyword_top_pick", "action_item"]
+
+
+def map_plan(keywords, rows, report_id, source_names, run_date=ACTION_DATE):
+    """keywords: keyword rows (id, report_name, report_id, keyword).
+    rows: {table: rows of that table for run_date}.
+    Returns (pairs, skipped, copies, busy):
+      pairs   [(keyword, from_id, to_id, {table: n})]  keywords that will be copied
+      skipped [(keyword, from_id, {table: n})]          no exact keyword in the report
+      copies  {table: [new rows]}                       id dropped, keyword_id set to the report's
+      busy    [(keyword, to_id, {table: n})]            the report keyword already has rows for run_date"""
+    target = {k["keyword"]: k["id"] for k in keywords if k.get("report_id") == report_id}
+    sources = sorted((k for k in keywords if k["report_name"] in source_names and k.get("report_id") is None),
+                     key=lambda k: k["id"])
+    pairs, skipped, busy = [], [], []
+    copies = {t: [] for t in MAP_TABLES}
+    for k in sources:
+        mine = {t: [r for r in rows[t] if r["keyword_id"] == k["id"] and r["run_date"] == run_date]
+                for t in MAP_TABLES}
+        counts = {t: len(mine[t]) for t in MAP_TABLES}
+        if not any(counts.values()):
+            continue  # nothing saved for this run date
+        to = target.get(k["keyword"])
+        if to is None:
+            skipped.append((k["keyword"], k["id"], counts))
+            continue
+        pairs.append((k["keyword"], k["id"], to, counts))
+        have = {t: sum(1 for r in rows[t] if r["keyword_id"] == to and r["run_date"] == run_date)
+                for t in MAP_TABLES}
+        if any(have.values()):
+            busy.append((k["keyword"], to, have))
+        for t in MAP_TABLES:
+            copies[t] += [{**{c: v for c, v in r.items() if c != "id"}, "keyword_id": to} for r in mine[t]]
+    return pairs, skipped, copies, busy
+
+
+def print_map_plan(pairs, skipped, copies, report_id, run_date=ACTION_DATE):
+    print(f"Copy the {run_date} rows to report {report_id} (exact keyword match only):")
+    print(f"  {'keyword':40} {'from id':>7} {'to id':>6} {'keyword_top_pick':>17} {'action_item':>12}")
+    for kw, frm, to, n in pairs:
+        print(f"  {kw:40} {frm:7} {to:6} {n['keyword_top_pick']:17} {n['action_item']:12}")
+    print(f"  {'total to add':40} {'':7} {'':6} {len(copies['keyword_top_pick']):17} {len(copies['action_item']):12}")
+    if skipped:
+        print(f"\nSkipped, no keyword with exactly this text in report {report_id} (nothing copied):")
+        for kw, frm, n in skipped:
+            print(f"  {kw:40} {frm:7} {'':6} {n['keyword_top_pick']:17} {n['action_item']:12}")
+
+
+def main_map_to_report():
+    i = sys.argv.index("--map-to-report")
+    try:
+        report_id = int(sys.argv[i + 1])
+    except (IndexError, ValueError):
+        sys.exit("Usage: python3 load_past_runs.py --map-to-report <report id> [--load]")
+    source_names = set(keyword_names().values())
+    api = make_api()  # the dry run reads the database too, it never writes
+    keywords = api("GET", "keyword", "?select=id,report_name,report_id,keyword").json()
+    rows = {t: api("GET", t, f"?select=*&run_date=eq.{ACTION_DATE}&order=id").json() for t in MAP_TABLES}
+    pairs, skipped, copies, busy = map_plan(keywords, rows, report_id, source_names)
+    print_map_plan(pairs, skipped, copies, report_id)
+    if busy:
+        sys.exit("\nSTOPPED: these report keywords already have rows for " + ACTION_DATE
+                 + ". Nothing was added:\n  " + "\n  ".join(
+                     f"{kw} (id {to}): {n['keyword_top_pick']} keyword_top_pick, {n['action_item']} action_item"
+                     for kw, to, n in busy))
+    if not pairs:
+        sys.exit("\nSTOPPED: nothing to copy. Nothing was added.")
+    if "--load" not in sys.argv or "--dry-run" in sys.argv:
+        print(f"\nDry run: nothing was added. To add the rows: python3 load_past_runs.py --map-to-report {report_id} --load")
+        return
+    print("\nAdding rows:")
+    for t in MAP_TABLES:
+        if copies[t]:
+            add(api, t, copies[t])
+    print("\nNow in the database for the report keywords:")
+    ids = ",".join(str(to) for _, _, to, _ in pairs)
+    wrong = False
+    for t in MAP_TABLES:
+        got = api("GET", t, f"?select=id&run_date=eq.{ACTION_DATE}&keyword_id=in.({ids})&limit=1",
+                  prefer="count=exact")
+        n = int(got.headers["content-range"].split("/")[1])
+        wrong = wrong or n != len(copies[t])
+        print(f"  {n:5}  {t}" + ("" if n == len(copies[t]) else f"   <- expected {len(copies[t])}"))
+    print("\nSome counts differ. Send me this output." if wrong else "\nAll counts match.")
+
+
 def check_links(data):
     """Every link must resolve before anything is sent."""
     keywords, checks, mentions, pages, structures, page_checks, reasoning, actions = data
@@ -392,6 +488,8 @@ def load(api, data):
 def main():
     if "--top-pick" in sys.argv:
         return main_top_pick()
+    if "--map-to-report" in sys.argv:
+        return main_map_to_report()
     data = collect()
     want = expected(data)
     print("Found in your files:")
