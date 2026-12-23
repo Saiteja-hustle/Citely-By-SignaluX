@@ -4,6 +4,10 @@
   python3 load_past_runs.py          dry run: reads the files, prints counts, sends nothing
   python3 load_past_runs.py --load   adds the rows, then counts them in the database
 
+  python3 load_past_runs.py --top-pick --dry-run   Top 5 only: reads keyword_top5.csv,
+                                                    prints rows per keyword, sends nothing
+  python3 load_past_runs.py --top-pick --load      Top 5 only: adds them to keyword_top_pick
+
 The secret key is read from supabase.env, in the same folder as this script:
   SUPABASE_SECRET_KEY=...
 """
@@ -167,6 +171,99 @@ def collect():
     return keywords, checks, mentions, pages, structures, page_checks, reasoning, actions
 
 
+# ---------- the keyword Top 5 (keyword_top5.csv) -> keyword_top_pick ----------
+
+TOP5_FILE = "keyword_top5.csv"
+
+
+def keyword_names():
+    """prompts.json -> {keyword: report_name}, the same list action_item rows are matched against."""
+    return {p["keyword"]: p["report_id"] for p in read(DATA / "prompts.json")}
+
+
+def top_pick_rows(folder, run_date=ACTION_DATE):
+    """keyword_top5.csv -> [(keyword, row)] (keyword_id added by the caller)."""
+    def num(v):
+        v = (v or "").strip()
+        return int(v) if v else None
+
+    rows = []
+    with open(Path(folder) / TOP5_FILE, newline="", encoding="utf-8-sig") as fh:
+        for t in csv.DictReader(fh):
+            backing = t.get("Pages backing it", t.get("Pages backing"))
+            rows.append((t["Keyword"], {
+                "run_date": run_date, "rank": num(t["Rank"]), "priority": t["Priority"] or None,
+                "type": (t["Type"] or "").strip().lower(), "task": t["Task"] or None,
+                "why": t["Why"] or None, "where_to_fix": t["Where"] or None,
+                "based_on": t["Based on"] or None, "pages_backing": num(backing),
+                "scope": t["Scope"] or None, "competitors": t["Competitors"] or None,
+                "source_urls": t["Source URLs"] or None}))
+    return rows
+
+
+def check_top_pick(rows, keywords):
+    """Every row must match a keyword, have a rank and a valid type, and appear once."""
+    problems, seen = [], set()
+    for kw, t in rows:
+        if kw not in keywords:
+            problems.append(f"top pick: unknown keyword {kw}")
+        if t["rank"] is None:
+            problems.append(f"top pick: {kw}: no rank")
+        if t["type"] not in ("content", "technical"):
+            problems.append(f"top pick: {kw} rank {t['rank']}: type must be content or technical")
+        if (kw, t["rank"]) in seen:
+            problems.append(f"top pick: {kw} rank {t['rank']} is in the file twice")
+        seen.add((kw, t["rank"]))
+    return problems
+
+
+def top_pick_counts(rows):
+    counts = {}
+    for kw, _ in rows:
+        counts[kw] = counts.get(kw, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def load_top_pick(api, rows, keywords, run_date=ACTION_DATE):
+    """Adds the Top 5 rows. Stops, adding nothing, if this run date is already loaded
+    or a keyword is not in the database."""
+    r = api("GET", "keyword_top_pick", f"?select=id&run_date=eq.{run_date}&limit=1",
+            prefer="count=exact")
+    have = int(r.headers["content-range"].split("/")[1])
+    if have:
+        sys.exit(f"STOPPED: keyword_top_pick already has {have} rows for {run_date}. Nothing was added.")
+    kid = {k["keyword"]: k["id"] for k in api("GET", "keyword", "?select=id,report_name,keyword").json()
+           if keywords.get(k["keyword"]) == k["report_name"]}
+    missing = sorted({kw for kw, _ in rows if kw not in kid})
+    if missing:
+        sys.exit("STOPPED: these keywords are not in the database, nothing was added:\n  "
+                 + "\n  ".join(missing))
+    return add(api, "keyword_top_pick", [{**t, "keyword_id": kid[kw]} for kw, t in rows])
+
+
+def main_top_pick():
+    folder = DATA / "action_items" / ACTION_DATE
+    keywords = keyword_names()
+    rows = top_pick_rows(folder)
+    print(f"Found in {folder / TOP5_FILE}: {len(rows)} rows, {len(top_pick_counts(rows))} keywords")
+    for kw, n in top_pick_counts(rows).items():
+        print(f"  {n:3}  {kw}")
+    problems = check_top_pick(rows, keywords)
+    if problems:
+        sys.exit("\nSTOPPED: problems, nothing sent:\n  " + "\n  ".join(problems[:20]))
+    print("All rows match a keyword.")
+    if "--load" not in sys.argv or "--dry-run" in sys.argv:
+        print("\nDry run: nothing was sent. To add the rows: python3 load_past_runs.py --top-pick --load")
+        return
+    api = make_api()
+    print("\nAdding rows:")
+    load_top_pick(api, rows, keywords)
+    n = int(api("GET", "keyword_top_pick", f"?select=id&run_date=eq.{ACTION_DATE}&limit=1",
+                prefer="count=exact").headers["content-range"].split("/")[1])
+    print(f"\nNow in the database for {ACTION_DATE}: {n}  keyword_top_pick"
+          + ("" if n == len(rows) else f"   <- file had {len(rows)}. Send me this output."))
+
+
 def check_links(data):
     """Every link must resolve before anything is sent."""
     keywords, checks, mentions, pages, structures, page_checks, reasoning, actions = data
@@ -293,6 +390,8 @@ def load(api, data):
 
 
 def main():
+    if "--top-pick" in sys.argv:
+        return main_top_pick()
     data = collect()
     want = expected(data)
     print("Found in your files:")
@@ -302,7 +401,7 @@ def main():
     if problems:
         sys.exit("\nSTOPPED: broken links, nothing sent:\n  " + "\n  ".join(problems[:20]))
     print("All links resolve.")
-    if "--load" not in sys.argv:
+    if "--load" not in sys.argv or "--dry-run" in sys.argv:
         print("\nDry run: nothing was sent. To add the rows: python3 load_past_runs.py --load")
         return
 
