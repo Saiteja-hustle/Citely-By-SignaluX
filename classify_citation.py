@@ -18,6 +18,24 @@ Whichever bucket's total is highest is the classification.
 This is a plain rule, not an LLM call: free, instant, and testable
 without re-running the embedding model.
 
+BUG, found and fixed 2026-12-18: bucket_for_chunk() read the bucket off a
+leading "1."/"2."/"3." in the chunk's own heading - that was true of
+source-of-truth-v1.md's old pillar-numbered headings, but source-of-
+truth/v3.md (the 84-reason catalogue that replaced it on 2026-12-17) has
+headings like "R001.", "R002." - no leading bucket digit at all. So this
+vote has silently returned "unknown" for every citation since the Dec 17
+swap, except the ones hitting the DIRECT_BUCKET_BY_SOURCE_TYPE shortcut
+below (confirms what the Dec 15/17 review sheet's Bucket column already
+showed: "unknown" everywhere except direct Reddit/YouTube rows). Fixed by
+falling back to each v3 reason chunk's own `category` field (Article
+writing / Content structure / Keywords and queries / Site structure /
+Technical AEO - see CATEGORY_TO_BUCKET below) when the heading has no
+leading number. Every one of those five categories maps to "article":
+the 84-reason catalogue is on-page/technical only - it has no
+discussion- or backlink-pillar reasons (see gaps.md), so under v3 the
+similarity vote can only ever land on "article"; discussion citations
+are still caught correctly by the direct source_type shortcut above.
+
 Needs data/corpus_index.json (run embed_corpus.py first, on your Mac).
 
 Usage:
@@ -67,6 +85,19 @@ DIRECT_BUCKET_BY_SOURCE_TYPE = {
     "youtube_video": "discussion",
 }
 
+# source-of-truth/v3.md's 84 reasons (the Dec 17 catalogue) carry a
+# `category` field instead of a numbered heading - every one of these five
+# is on-page/technical, so every one maps to "article". If a discussion- or
+# backlink-pillar category is ever added to the catalogue, add it here
+# rather than assuming "article" by default.
+CATEGORY_TO_BUCKET = {
+    "Article writing": "article",
+    "Content structure": "article",
+    "Keywords and queries": "article",
+    "Site structure": "article",
+    "Technical AEO": "article",
+}
+
 
 def row_to_query_sentence(row: dict) -> str:
     return f"{row['competitor']}, cited via {row['source_label']}, for the keyword {row['keyword']}"
@@ -82,14 +113,17 @@ def cosine_similarity(a: list, b: list) -> float:
 
 
 def bucket_for_chunk(chunk: dict):
-    """Read the bucket straight off the chunk's own heading number.
-    Returns 'article' / 'discussion' / 'backlink', or None if the
-    heading has no leading number (it's not a why-citation-happens
-    section)."""
+    """Read the bucket off the chunk's own heading number (source-of-
+    truth-v1.md's old "1.x"/"2.x"/"3.x" scheme) first; if there's no
+    leading number, fall back to the chunk's `category` field (source-of-
+    truth/v3.md's 84-reason catalogue - see CATEGORY_TO_BUCKET and the
+    BUG note above). Returns 'article' / 'discussion' / 'backlink', or
+    None if neither is present (not a why-citation-happens section, e.g.
+    a "meta" or "rubric" chunk)."""
     m = HEADING_NUMBER_RE.match(chunk["heading"].strip())
-    if not m:
-        return None
-    return BUCKET_NAMES.get(m.group(1))
+    if m:
+        return BUCKET_NAMES.get(m.group(1))
+    return CATEGORY_TO_BUCKET.get(chunk.get("category"))
 
 
 def classify(scored_chunks: list, source_type: str | None = None):

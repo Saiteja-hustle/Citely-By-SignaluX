@@ -1,0 +1,48 @@
+/* Colours and controls copied from the Claude Design screens. */
+body { margin: 0; background: #F6F7F9; font-family: Inter, system-ui, sans-serif; color: #15171C; }
+a { color: #2B4FCB; } a:hover { color: #1E3A9E; }
+.muted { color: #555D6B; }
+.err { font-size: 13px; color: #B42318; }
+.card { background: #fff; border: 1px solid #E3E6EB; border-radius: 12px; }
+.inp { width: 100%; box-sizing: border-box; height: 44px; padding: 0 12px; border: 1px solid #CDD2DA; border-radius: 8px; font: inherit; font-size: 15px; color: #15171C; background: #fff; }
+.inp:focus { outline: 2px solid #2B4FCB; outline-offset: 1px; border-color: #2B4FCB; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 44px; padding: 0 20px; border-radius: 8px; border: 0; background: #2B4FCB; color: #fff; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; text-decoration: none; box-sizing: border-box; }
+.btn:hover { background: #1E3A9E; }
+.btn:disabled { background: #B9C3E6; cursor: not-allowed; }
+.btn2 { background: #fff; color: #15171C; border: 1px solid #CDD2DA; }
+.btn2:hover { background: #F6F7F9; }
+.lnk { background: none; border: 0; padding: 0; font: inherit; font-size: 14px; color: #2B4FCB; cursor: pointer; text-decoration: underline; }
+.label { font-size: 14px; font-weight: 500; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.t { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+.t thead th { position: sticky; top: 0; text-align: left; font-weight: 500; color: #555D6B; font-size: 13px; padding: 10px 14px; background: #F6F7F9; border-bottom: 1px solid #E3E6EB; }
+.t td { padding: 12px 14px; border-bottom: 1px solid #EEF0F3; }
+.t tbody tr:last-child td { border-bottom: 0; }
+.num { text-align: right !important; font-variant-numeric: tabular-nums; }
+.sb { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.ck { width: 18px; height: 18px; accent-color: #2B4FCB; cursor: pointer; }
+.chipx { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border: 0; background: none; border-radius: 6px; cursor: pointer; color: #555D6B; }
+.chipx:hover { background: #E3E6EB; }
+.pill { margin-left: 8px; font-size: 12px; color: #555D6B; border: 1px solid #CDD2DA; border-radius: 999px; padding: 2px 8px; }
+.spin { width: 28px; height: 28px; border-radius: 50%; border: 3px solid #E3E6EB; border-top-color: #2B4FCB; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+/* Phase 2: dashboard and prompt detail (design screens 6 and 7). */
+.nav { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px; border-radius: 8px; color: #3A404B; text-decoration: none; font-size: 14px; font-weight: 500; }
+.nav:hover { background: #EEF0F3; color: #15171C; }
+.t2 { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+.t2 thead th { text-align: left; font-weight: 500; color: #555D6B; font-size: 13px; padding: 0 16px; height: 42px; background: #F6F7F9; border-bottom: 1px solid #E3E6EB; }
+.t2 tbody th { text-align: left; font-weight: 500; padding: 12px 16px; border-bottom: 1px solid #EEF0F3; }
+.t2 td { padding: 12px 16px; border-bottom: 1px solid #EEF0F3; }
+.t2 tbody tr:last-child td, .t2 tbody tr:last-child th { border-bottom: 0; }
+.tag { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid #CDD2DA; color: #3A404B; white-space: nowrap; }
+.named { display: inline-flex; padding: 3px 10px; border-radius: 999px; background: #E7F4EC; color: #1A6B3C; font-weight: 500; }
+.notnamed { display: inline-flex; padding: 3px 10px; border-radius: 999px; background: #FDF1E6; color: #93400B; font-weight: 500; }
+.banner { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 10px; margin-bottom: 20px; font-size: 14px; }
+.b-info { background: #F1F4FD; border: 1px solid #D5DDF6; color: #1E3A9E; }
+.b-ok { background: #EEF8F2; border: 1px solid #C6E6D2; color: #1A6B3C; }
+.b-bad { background: #FEF6F5; border: 1px solid #F1C4BF; color: #8A1C12; }
+.spin16 { width: 16px; height: 16px; flex: none; border-radius: 50%; border: 2px solid #C9D3F2; border-top-color: #2B4FCB; animation: spin 0.9s linear infinite; }
+.sk { border-radius: 12px; background: #E9ECF0; animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .spin16, .sk { animation: none; } }

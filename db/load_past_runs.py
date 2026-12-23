@@ -40,6 +40,69 @@ def pick(source, *names):
     return {n: source.get(n) for n in names}
 
 
+# ---------- one check result -> rows (also used by worker.py) ----------
+
+def check_row(c):
+    """A check_citations.py result -> one checks row (keyword_id added by the caller)."""
+    return pick(c, "checked_at", "status_code", "status_message", "cost", "overview_present",
+                "asynchronous_ai_overview", "named", "raw_response")
+
+
+def mention_rows(c):
+    """A check_citations.py result -> its competitor_mention rows (check_id added by the caller)."""
+    rows = []
+    for found_by, key in (("ai", "competitors"), ("list", "known_competitors_named")):
+        for m in c[key]:
+            row = pick(m, "name", "source_name", "source_title", "source_url", "source_type",
+                       "has_citation", "is_search_keyword", "recurring", "recurrence_days",
+                       "recurrence_checked_days")
+            row["found_by"] = found_by
+            rows.append(row)
+    return rows
+
+
+# ---------- one fetched page / checked page / reasoning file -> rows (also used by worker.py) ----------
+
+STRUCT_FIELDS = ["title", "meta_description", "canonical", "robots_meta", "headings", "lists",
+                 "tables", "faq", "dates", "schema", "author", "links"]
+
+
+def page_row(p):
+    """A saved data/pages file -> one page row."""
+    return pick(p, "url", "resolved_url", "fetched_at", "ok", "status_code",
+                "error", "title", "text", "word_count")
+
+
+def page_row_from_structure(s):
+    """A fetch_structure.py result with no saved page file -> one page row."""
+    return {"url": s["url"], "resolved_url": s["url"], "fetched_at": s["fetched_at"], "ok": True,
+            "status_code": s.get("http_status"), "error": None, "title": s.get("title"),
+            "text": s.get("text"), "word_count": len((s.get("text") or "").split())}
+
+
+def structure_row(s):
+    """A fetch_structure.py result -> one page_structure row (page_id added by the caller)."""
+    return pick(s, *STRUCT_FIELDS)
+
+
+def page_check_row(res):
+    """One reason's check result -> one competitor_page_check row
+    (page_id, keyword_id and reason_id added by the caller)."""
+    return pick(res, "checker_type", "use_as", "status", "value", "note")
+
+
+def reasoning_row(r):
+    """A draft_reasoning.py record -> one reasoning row (competitor_mention_id added by the caller)."""
+    result = r.get("result") or {}
+    row = pick(r, "bucket", "page_fetch_ok", "page_fetch_error", "llm_called", "skip_reason",
+               "model", "pipeline", "verdict", "notes")
+    row.update(pick(result, "grounded", "cited_fact", "cited_chunk_id", "used_chunk_ids", "my_read"))
+    row.update({"passed_reasons": r.get("all_passed_reasons"), "created_at": None,
+                "rubric_version": r.get("rubric_version"),  # empty for runs before this was recorded
+                "source_version": r.get("source_version")})
+    return row
+
+
 # ---------- read the files into rows (links are still names, not ids) ----------
 
 def collect():
@@ -50,22 +113,14 @@ def collect():
 
     for f in sorted((DATA / "checks").glob("prompt*.json")):
         c = read(f)
-        row = pick(c, "checked_at", "status_code", "status_message", "cost", "overview_present",
-                   "asynchronous_ai_overview", "named", "raw_response")
-        checks.append((f.name, c["keyword"], row))
-        for found_by, key in (("ai", "competitors"), ("list", "known_competitors_named")):
-            for m in c[key]:
-                row = pick(m, "name", "source_name", "source_title", "source_url", "source_type",
-                           "has_citation", "is_search_keyword", "recurring", "recurrence_days",
-                           "recurrence_checked_days")
-                row["found_by"] = found_by
-                mentions.append((f.name, row))
+        checks.append((f.name, c["keyword"], check_row(c)))
+        for row in mention_rows(c):
+            mentions.append((f.name, row))
 
     pages = {}
     for f in sorted((DATA / "pages").glob("*.json")):
         p = read(f)
-        pages[p["url"]] = pick(p, "url", "resolved_url", "fetched_at", "ok", "status_code",
-                               "error", "title", "text", "word_count")
+        pages[p["url"]] = page_row(p)
 
     page_checks = []
     for f in sorted((DATA / "checks").glob("*.json")):
@@ -80,26 +135,15 @@ def collect():
         if url not in pages:
             if url not in checked_urls:
                 continue  # no saved page and no checks: nothing links to it
-            pages[url] = {"url": url, "resolved_url": url, "fetched_at": s["fetched_at"], "ok": True,
-                          "status_code": s.get("http_status"), "error": None, "title": s.get("title"),
-                          "text": s.get("text"), "word_count": len((s.get("text") or "").split())}
-        structures.append((url, pick(s, "title", "meta_description", "canonical", "robots_meta",
-                                     "headings", "lists", "tables", "faq", "dates", "schema",
-                                     "author", "links")))
+            pages[url] = page_row_from_structure(s)
+        structures.append((url, structure_row(s)))
 
     reasoning = []
     for f in sorted((DATA / "reasoning").rglob("*.json")):
         r = read(f)
         if r.get("pipeline") != "step6-checks-v1":
             continue  # older versions are not loaded
-        result = r.get("result") or {}
-        row = pick(r, "bucket", "page_fetch_ok", "page_fetch_error", "llm_called", "skip_reason",
-                   "model", "pipeline", "verdict", "notes")
-        row.update(pick(result, "grounded", "cited_fact", "cited_chunk_id", "used_chunk_ids", "my_read"))
-        row.update({"passed_reasons": r.get("all_passed_reasons"), "created_at": None,
-                    "rubric_version": r.get("rubric_version"),  # empty for runs before this was recorded
-                    "source_version": r.get("source_version")})
-        reasoning.append((r["check_file"], r["competitor"], row))
+        reasoning.append((r["check_file"], r["competitor"], reasoning_row(r)))
 
     folder = DATA / "action_items" / ACTION_DATE
     facts = {}
@@ -153,17 +197,25 @@ def expected(data):
 
 # ---------- talk to Supabase ----------
 
-def make_api():
+def make_api(stop_on_error=True):
+    """stop_on_error=False (worker.py) raises an error instead of exiting.
+    SUPABASE_URL and SUPABASE_SECRET_KEY set in the environment win over the file."""
+    import os
+
     import requests
 
     env = Path(__file__).with_name("supabase.env")
-    key = ""
+    key = os.environ.get("SUPABASE_SECRET_KEY", "")
+    url = os.environ.get("SUPABASE_URL", "")
     if env.exists():
         for line in env.read_text().splitlines():
-            if line.startswith("SUPABASE_SECRET_KEY="):
+            if line.startswith("SUPABASE_SECRET_KEY=") and not key:
                 key = line.split("=", 1)[1].strip().strip("\"'")
+            if line.startswith("SUPABASE_URL=") and not url:
+                url = line.split("=", 1)[1].strip().strip("\"'")
     if not key:
         sys.exit(f"No SUPABASE_SECRET_KEY found in {env}")
+    base = url.rstrip("/") + "/rest/v1/" if url else URL
     headers = {"apikey": key}
     if not key.startswith("sb_"):
         headers["Authorization"] = f"Bearer {key}"  # older style keys need this too
@@ -172,7 +224,9 @@ def make_api():
         h = dict(headers)
         if prefer:
             h["Prefer"] = prefer
-        r = requests.request(method, URL + table + query, headers=h, json=rows, timeout=120)
+        r = requests.request(method, base + table + query, headers=h, json=rows, timeout=120)
+        if not r.ok and not stop_on_error:
+            raise RuntimeError(f"{table}: {r.status_code} {r.text[:300]}")
         if not r.ok:
             sys.exit(f"\nSTOPPED at table '{table}': {r.status_code} {r.text[:600]}\n"
                      "Send me this message. Do not run it again yet.")
@@ -225,7 +279,7 @@ def load(api, data):
 
     add(api, "competitor_page_check", [
         {"page_id": page_id[c["url"]], "keyword_id": kid[c["query"]], "reason_id": rid,
-         **pick(res, "checker_type", "use_as", "status", "value", "note")}
+         **page_check_row(res)}
         for c in page_checks for rid, res in c["results"].items()])
 
     rows = []

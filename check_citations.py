@@ -742,7 +742,17 @@ def _recurrence_display(c: dict) -> str:
     return f"  [new — not seen in last {checked} day(s)]"
 
 
-def check_keyword(prompt: dict) -> dict:
+def check_keyword(
+    prompt: dict,
+    brand_name: str = BRAND_NAME,
+    known_competitors: list[str] | None = None,
+    prior_days: dict | None = None,
+) -> dict:
+    """Check one keyword. The command line uses the defaults (CursorClip,
+    KNOWN_COMPETITORS, history from data/checks/). worker.py passes the
+    report's brand name and competitors, and the history from the database."""
+    if known_competitors is None:
+        known_competitors = KNOWN_COMPETITORS
     keyword = prompt["keyword"]
     api_response = call_dataforseo(keyword)
 
@@ -761,20 +771,21 @@ def check_keyword(prompt: dict) -> dict:
 
     ai_overview_item = extract_ai_overview_item(api_response)
     overview_present = ai_overview_item is not None
-    named = brand_is_named(ai_overview_item, BRAND_NAME) if ai_overview_item else False
+    named = brand_is_named(ai_overview_item, brand_name) if ai_overview_item else False
     asynchronous = (
         ai_overview_item.get("asynchronous_ai_overview") if ai_overview_item else None
     )
-    competitors = extract_competitors(ai_overview_item, BRAND_NAME, keyword) if ai_overview_item else []
+    competitors = extract_competitors(ai_overview_item, brand_name, keyword) if ai_overview_item else []
     known_competitors_named = (
-        find_known_competitors(ai_overview_item, KNOWN_COMPETITORS, competitors, keyword)
+        find_known_competitors(ai_overview_item, known_competitors, competitors, keyword)
         if ai_overview_item else []
     )
 
     # Stage 2.14 — tag each name with whether it showed up on an earlier
     # checked day within the window, before this run gets saved as today's.
     today = datetime.now(timezone.utc).date()
-    prior_days = _load_prior_days_competitor_names(prompt["prompt_id"], today)
+    if prior_days is None:
+        prior_days = _load_prior_days_competitor_names(prompt["prompt_id"], today)
     _tag_recurrence(competitors, prior_days)
     _tag_recurrence(known_competitors_named, prior_days)
 

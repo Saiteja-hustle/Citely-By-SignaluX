@@ -3,8 +3,11 @@
 Built on 2026-12-21 in Supabase (project `Citely-By-SignaluX`). SQL: [`db/schema.sql`](../db/schema.sql).
 `fix`, `result_log` and the own page check wait for phase 5.
 
+Phase 1 UI adds `report` and four `keyword` columns: [`db/phase1-ui.sql`](../db/phase1-ui.sql).
+
 ## Links
 
+- report -> keyword (`report_id`)
 - keyword -> checks (`keyword_id`) -> competitor_mention (`check_id`) -> reasoning (`competitor_mention_id`)
 - keyword -> action_item (`keyword_id`)
 - keyword -> competitor_page_check (`keyword_id`)
@@ -17,7 +20,8 @@ competitor_mention matches page by URL only. action_item keeps competitor names 
 
 | Table | One row is |
 |---|---|
-| keyword | one search term tracked for a report |
+| report | one user's brand: owner, brand name, website, competitors |
+| keyword | one search term for a report, with clicks, CTR and a `tracked` on/off flag |
 | checks | one keyword checked on Google once |
 | competitor_mention | one competitor named in one check |
 | page | one URL fetched at one time |
@@ -30,7 +34,9 @@ competitor_mention matches page by URL only. action_item keeps competitor names 
 
 - Every `_id` points to a row that exists.
 - Seven tables only accept new rows. `keyword` stays editable.
-- Row level security is on for all 8 tables.
+- Row level security is on for all 9 tables.
+- A logged-in user reads and changes only their own `report` and its `keyword` rows. The other 7 tables have no access rules yet, so the app cannot read them.
+- The app writes `keyword.report_name` as `report-<report id>`.
 - The rubric stays in files.
 - Only `step6-checks-v1` reasoning is loaded.
 
