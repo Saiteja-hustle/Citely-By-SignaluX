@@ -19,7 +19,12 @@ The app and this worker only talk through Supabase:
      draft the reasoning. It writes page, page_structure, competitor_page_check
      and reasoning rows. A problem with one competitor is printed and skipped;
      it never fails the run or touches the citation results.
-  4. It sets the run to done, or to failed with a short error, and waits for the next one.
+  4. Phase 4: action items from the new checks and their reasoning, with
+     draft_action_items.py's gates, verifier and priority rules as they are (Haiku,
+     1 call per keyword per 3 signals, plus 1 retry only if an item fails). It writes
+     action_item and keyword_top_pick rows for the check's date. A problem with one
+     keyword is printed and skipped; it never fails the run.
+  5. It sets the run to done, or to failed with a short error, and waits for the next one.
 
 Settings (read from the environment first, then from these gitignored files):
   db/supabase.env  SUPABASE_URL, SUPABASE_SECRET_KEY
@@ -280,6 +285,237 @@ def run_reasoning(api, new_checks: list[tuple[dict, int]]) -> None:
     explain_all(api, R, plan)
 
 
+# ---------- phase 4: action items ----------
+
+def load_drafter():
+    """draft_action_items.py as it is: its gates, verifier and priority rules. Inputs come
+    from the database below, never from the pipeline's files."""
+    import draft_action_items as DAI
+    import draft_reasoning as DR
+
+    chunks = DR.load_chunks()
+    return {"DAI": DAI, "chunks": chunks, "reason_chunks": DR.reason_chunks_by_reason_id(chunks),
+            "examples": DAI.load_examples()}
+
+
+def q(value) -> str:
+    """A value inside a query string (URLs carry ?, &, # and commas)."""
+    from urllib.parse import quote
+    return quote(str(value), safe=":/")
+
+
+def phase3_record(r: dict, mention: dict, check_tag: str) -> dict:
+    """A reasoning row -> the phase 3 record draft_action_items.gate() reads. The row is
+    linked to a mention of this check, so check_file is this check; source_url is the URL
+    of the mention the reasoning was made for."""
+    return {"check_file": check_tag, "source_url": mention.get("source_url"), "bucket": r.get("bucket"),
+            "verdict": r.get("verdict"), "skip_reason": r.get("skip_reason"),
+            "result": {k: r.get(k) for k in ("grounded", "cited_fact", "cited_chunk_id", "used_chunk_ids", "my_read")},
+            "all_passed_reasons": r.get("passed_reasons") or []}
+
+
+def saved_page(api, DAI, url: str, keyword_id: int) -> dict | None:
+    """draft_action_items.cached_page from the database: the newest saved page of this URL
+    that has competitor_page_check rows for this keyword. The checks are read as saved
+    (the reasoning step ran them), not re-run. None if there are none."""
+    pages = api("GET", "page", f"?select=id&url=eq.{q(url)}&order=id.desc").json()
+    for pg in pages:
+        rows = api("GET", "competitor_page_check", "?select=reason_id,checker_type,use_as,status,value,note"
+                   f"&page_id=eq.{pg['id']}&keyword_id=eq.{keyword_id}").json()
+        if not rows:
+            continue
+        st = api("GET", "page_structure", f"?select=headings&page_id=eq.{pg['id']}").json()
+        n = DAI.h2_sections({"headings": (st[0].get("headings") if st else None) or []})
+        checks = {r["reason_id"]: {k: r.get(k) for k in ("checker_type", "use_as", "status", "value", "note")}
+                  for r in rows}
+        return {"checks": checks, "sections": n, "thin": n < DAI.MIN_SECTIONS}
+    return None
+
+
+def action_jobs(api, A, kw: dict, check: dict) -> tuple[list, list]:
+    """draft_action_items.keyword_jobs on one keyword's check, read from the database."""
+    DAI = A["DAI"]
+    tag = f"check {check['id']}"
+    mentions = api("GET", "competitor_mention", "?select=id,name,source_url,source_type,found_by"
+                   f"&check_id=eq.{check['id']}&order=id").json()
+    mentions.sort(key=lambda m: (m.get("found_by") != "ai", m["id"]))  # like the check file: ai, then list
+    by_id = {m["id"]: m for m in mentions}
+    rows = DAI.dedupe_rows({"keyword": kw["keyword"], "competitor": m["name"], "source_url": m.get("source_url"),
+                            "source_type": m.get("source_type"), "_found_in_file": tag} for m in mentions)
+
+    # phase 3 records, keyed like the pipeline's files: competitor + source type (newest row wins)
+    recs = {}
+    if by_id:
+        for r in fetch_chunked(api, "reasoning", "*", "competitor_mention_id", list(by_id)):
+            m = by_id[r["competitor_mention_id"]]
+            recs[(competitor_key(m["name"]), m.get("source_type"))] = phase3_record(r, m, tag)
+
+    pages = {}
+    for url in DAI.action_page_urls(rows):
+        pg = saved_page(api, DAI, url, kw["id"])
+        if pg is not None:
+            pages[url] = pg
+    phase1 = {k: kw.get(k) for k in ("position", "impressions") if kw.get(k) is not None}
+    phase2 = {"overview_present": check.get("overview_present"), "cursorclip_named": check.get("named"),
+              "check_file": tag}
+    return DAI.keyword_jobs(kw["keyword"], rows, pages,
+                            lambda r: recs.get((competitor_key(r["competitor"]), r.get("source_type"))),
+                            A["chunks"], A["reason_chunks"], phase1, phase2)
+
+
+def has_rows(api, table: str, keyword_id: int, run_date: str) -> bool:
+    return bool(api("GET", table, f"?select=id&keyword_id=eq.{keyword_id}&run_date=eq.{run_date}&limit=1").json())
+
+
+def plan_actions(api, A, checks: list[tuple[dict, int]]) -> list[dict]:
+    """One entry per keyword: its check's run date, and its jobs, or why it is skipped."""
+    plan = []
+    for kw, check_id in checks:
+        e = {"kw": kw, "jobs": [], "no_action": [], "skip": None}
+        try:
+            c = api("GET", "checks", f"?select=id,checked_at,overview_present,named&id=eq.{check_id}").json()[0]
+            e["run_date"] = str(utc_date(c["checked_at"]))
+            done = [t for t in ("action_item", "keyword_top_pick") if has_rows(api, t, kw["id"], e["run_date"])]
+            if done:
+                e["skip"] = f"already has {' and '.join(done)} rows for {e['run_date']}"
+            else:
+                full = api("GET", "keyword", f"?select=id,keyword,impressions,position&id=eq.{kw['id']}").json()
+                e["jobs"], e["no_action"] = action_jobs(api, A, {**kw, **(full[0] if full else {})}, c)
+        except (Exception, SystemExit) as err:
+            e["skip"] = f"PROBLEM: {short(err)}"
+        plan.append(e)
+    return plan
+
+
+def action_counts(A, e: dict) -> dict:
+    """Exact counts before any LLM call. Items and Top 5 rows are the most the calls can give:
+    one item per signal; a signal left without an item becomes one more no-action row."""
+    n_sig = sum(len(j["signals"]) for j in e["jobs"])
+    return {"signals": n_sig, "calls": len(e["jobs"]), "items": n_sig, "no_action": len(e["no_action"]),
+            "top5": min(A["DAI"].TOP_N, n_sig)}
+
+
+def print_action_plan(A, plan: list[dict]) -> None:
+    tot = {"signals": 0, "calls": 0, "items": 0, "no_action": 0, "top5": 0}
+    for e in plan:
+        name = e["kw"]["keyword"]
+        if e["skip"]:
+            print(f"  Actions {name!r}: skipped, {e['skip']}.")
+            continue
+        n = action_counts(A, e)
+        for k in tot:
+            tot[k] += n[k]
+        print(f"  Actions {name!r} (run date {e['run_date']}): {n['signals']} signal(s), "
+              f"{n['calls']} LLM call(s) (+ at most {n['calls']} retry), up to {n['items']} item(s), "
+              f"{n['no_action']} no-action row(s) (+1 for each signal left without an item), "
+              f"up to {n['top5']} Top 5 row(s).")
+        for j in e["jobs"]:
+            for g in j["signals"]:
+                print(f"      {g['priority']}  {g['id']} {g['heading'][:55]}  ({g['support']} page(s))")
+        for r in e["no_action"]:
+            print(f"      no action  {r['competitor']}: {r['notes'][:100]}")
+    print(f"  Actions total: {tot['signals']} signal(s), {tot['calls']} LLM call(s) (+ at most "
+          f"{tot['calls']} retry), up to {tot['items']} item(s), {tot['no_action']} no-action row(s), "
+          f"up to {tot['top5']} Top 5 row(s). No DataForSEO call.")
+
+
+def action_rows(A, e: dict) -> tuple[list[dict], list[dict]]:
+    """(action_item rows, keyword_top_pick rows) for one keyword, with the loader's mapping
+    (load_past_runs.action_row / top_pick_row), keyword_id straight from the check's keyword."""
+    DAI, kid, day = A["DAI"], e["kw"]["id"], e["run_date"]
+    facts = {(j["keyword"], it["based_on_chunk_id"]): it.get("cited_fact")
+             for j in e["jobs"] for it in j.get("items") or []}
+    csv_rows = [x for j in e["jobs"] for x in DAI.item_rows(j)] + [DAI.no_action_row(r) for r in e["no_action"]]
+    items = [{**L.action_row(a, facts, day), "keyword_id": kid} for a in csv_rows]
+    top = [{**L.top_pick_row(t, day), "keyword_id": kid} for t in DAI.keyword_top5(e["jobs"])]
+    return items, top
+
+
+def draft_one(api, A, e: dict) -> int:
+    """LLM calls for one keyword, then its rows. Nothing is written if a call raises."""
+    calls = 0
+    for j in e["jobs"]:
+        j.update(A["DAI"].draft_items(j, A["examples"]))
+        calls += j["llm_calls"]
+    items, top = action_rows(A, e)
+    if items:
+        api("POST", "action_item", "", L.clean(items))
+    if top:
+        api("POST", "keyword_top_pick", "", L.clean(top))
+    n_act = sum(r["status"] == "action" for r in items)
+    print(f"    {e['kw']['keyword']!r} ({e['run_date']}): {n_act} item(s), {len(items) - n_act} no-action row(s), "
+          f"{len(top)} Top 5 row(s), {calls} LLM call(s)")
+    return calls
+
+
+def draft_all(api, A, plan: list[dict]) -> None:
+    n_llm = n_saved = n_problems = 0
+    for e in plan:
+        if e["skip"]:
+            continue
+        if not e["jobs"] and not e["no_action"]:
+            print(f"    {e['kw']['keyword']!r} ({e['run_date']}): no competitor rows, nothing to save.")
+            continue
+        try:
+            n_llm += draft_one(api, A, e)
+            n_saved += 1
+        except (Exception, SystemExit) as err:
+            n_problems += 1
+            print(f"    PROBLEM actions {e['kw']['keyword']!r}: {short(err)}. Nothing saved for it.")
+    print(f"  Actions: {n_saved} keyword(s) saved, {n_problems} problem(s), {n_llm} LLM call(s) counted.")
+
+
+def run_actions(api, new_checks: list[tuple[dict, int]]) -> None:
+    """Phase 4 step of Check now. Never raises: every problem is printed and the run still ends done."""
+    try:
+        A = load_drafter()
+        plan = plan_actions(api, A, new_checks)
+        print_action_plan(A, plan)
+        draft_all(api, A, plan)
+    except (Exception, SystemExit) as e:
+        print(f"  Actions: skipped, could not run: {short(e)}")
+
+
+def latest_checks(api, report: dict) -> list[tuple[dict, int]]:
+    latest = []
+    for kw in tracked_keywords(api, report["id"]):
+        rows = api("GET", "checks", f"?select=id,checked_at&keyword_id=eq.{kw['id']}"
+                                    "&order=checked_at.desc,id.desc&limit=1").json()
+        if rows:
+            latest.append((kw, rows[0]["id"]))
+        else:
+            print(f"  {kw['keyword']!r}: not checked yet, skipped.")
+    return latest
+
+
+def actions_only(api, report_id: int | None, dry_run: bool) -> None:
+    """Only the action items step, on the latest saved check (and its reasoning) of each tracked
+    prompt. No DataForSEO call, no run row, only adds rows."""
+    report = pick_report(api, report_id)
+    tag = "Dry run, actions only" if dry_run else "Actions only"
+    print(f"{tag}: report {report['id']} ({report['brand_name']}). No DataForSEO call, no run row.")
+    busy = api("GET", "run", f"?select=id&report_id=eq.{report['id']}&status=in.(queued,running)").json()
+    if busy:
+        sys.exit("A check is queued or running for this report. Try again when it is done. Nothing was done.")
+    latest = latest_checks(api, report)
+    if not latest:
+        print("  No saved checks. Nothing to do.")
+        return
+    A = load_drafter()
+    plan = plan_actions(api, A, latest)
+    print_action_plan(A, plan)
+    if dry_run:
+        print("Dry run: nothing was changed and no paid call was made.")
+        return
+    if all(e["skip"] or not (e["jobs"] or e["no_action"]) for e in plan):
+        print("  Nothing to do.")
+        return
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        sys.exit("Missing settings: ANTHROPIC_API_KEY. Add it to .env. Nothing was run.")
+    draft_all(api, A, plan)
+    print("Actions only: done.")
+
+
 def pick_report(api, report_id: int | None) -> dict:
     if report_id is not None:
         return load_report(api, report_id)
@@ -339,6 +575,8 @@ def print_plan(keywords: list[dict]) -> None:
     print(f"  Then reasons: up to {MAX_REASONS_PER_KEYWORD * n} page fetch(es) and up to "
           f"{2 * MAX_REASONS_PER_KEYWORD * n} LLM call(s) ({MAX_REASONS_PER_KEYWORD} vendor blog "
           f"pages per keyword, 1 call each plus 1 retry only if a quote fails).")
+    print("  Then action items: 1 LLM call per keyword per 3 signals found (plus 1 retry only if an "
+          "item fails); the exact count is printed once the reasons are saved.")
 
 
 def run_one(api, run: dict) -> None:
@@ -366,6 +604,7 @@ def run_one(api, run: dict) -> None:
             print(f"  [{i}/{len(keywords)}] {kw['keyword']}: overview={result['overview_present']} "
                   f"named={result['named']} cost=${result['cost']}")
         run_reasoning(api, new_checks)  # never raises; the run stays 'running' meanwhile
+        run_actions(api, new_checks)    # never raises either
         set_run(api, run_id, "", {"status": "done", "finished_at": now_iso()})
         print(f"Run {run_id}: done.")
     except (Exception, SystemExit) as e:
@@ -403,13 +642,16 @@ def main() -> None:
     report_id = None
     if "--report" in args:
         i = args.index("--report")
-        if i + 1 >= len(args) or not args[i + 1].isdigit() or "--reasoning-only" not in args:
-            sys.exit("Use --report <id> together with --reasoning-only. Nothing was done.")
+        if (i + 1 >= len(args) or not args[i + 1].isdigit()
+                or not ({"--reasoning-only", "--actions-only"} & set(args))):
+            sys.exit("Use --report <id> together with --reasoning-only or --actions-only. Nothing was done.")
         report_id = int(args[i + 1])
         args = args[:i] + args[i + 2:]
-    unknown = [a for a in args if a not in ("--dry-run", "--reasoning-only")]
+    unknown = [a for a in args if a not in ("--dry-run", "--reasoning-only", "--actions-only")]
     if unknown:
         sys.exit(f"Unknown option {unknown[0]}. Nothing was done.")
+    if "--reasoning-only" in args and "--actions-only" in args:
+        sys.exit("Use --reasoning-only or --actions-only, not both. Nothing was done.")
     dry_run = "--dry-run" in args
 
     C.load_env(BASE_DIR / ".env")
@@ -418,6 +660,9 @@ def main() -> None:
 
     if "--reasoning-only" in args:
         reasoning_only(api, report_id, dry_run)
+        return
+    if "--actions-only" in args:
+        actions_only(api, report_id, dry_run)
         return
 
     if dry_run:
